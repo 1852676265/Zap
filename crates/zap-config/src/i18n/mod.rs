@@ -296,6 +296,30 @@ pub fn format_agent_retry_drop_progress(attempt: u32, max: u32, has_output: bool
     .into_owned()
 }
 
+/// 网关首字节等待超时重试进度。
+pub fn format_agent_retry_open_timeout_progress(
+    timeout_secs: u64,
+    attempt: u32,
+    max: u32,
+) -> String {
+    t(Msg::AgentRetryOpenTimeoutProgress {
+        timeout_secs,
+        attempt,
+        max,
+    })
+    .into_owned()
+}
+
+/// 上游服务端 5xx 异常重试进度。
+pub fn format_agent_retry_server_error_progress(status: u16, attempt: u32, max: u32) -> String {
+    t(Msg::AgentRetryServerErrorProgress {
+        status,
+        attempt,
+        max,
+    })
+    .into_owned()
+}
+
 /// 重试恢复成功收口文案。
 pub fn format_agent_retry_recovered(attempts: u32) -> String {
     t(Msg::AgentRetryRecovered { attempts }).into_owned()
@@ -1269,6 +1293,16 @@ mod tests {
                 attempt: 3,
                 max: 9,
                 has_output: false,
+            },
+            Msg::AgentRetryOpenTimeoutProgress {
+                timeout_secs: 180,
+                attempt: 2,
+                max: 9,
+            },
+            Msg::AgentRetryServerErrorProgress {
+                status: 502,
+                attempt: 1,
+                max: 9,
             },
             Msg::AgentRetryRecovered { attempts: 2 },
             Msg::AgentStreamTimeoutTerminal,

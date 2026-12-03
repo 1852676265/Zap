@@ -13,7 +13,7 @@ import {
   toggleSchedule,
   runScheduleNow,
   sendScheduleAiDialog,
-  pickNativeDirectory,
+  pickDirectoryWithFallback,
 } from '../api';
 import { useT } from '../settings';
 import { Select, SelectOption } from './Select';
@@ -210,6 +210,7 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
   const [runningNow, setRunningNow] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<ScheduleTask | null>(null);
   const [cwdPickerOpen, setCwdPickerOpen] = useState(false);
+  const nativePickPendingRef = useRef(false);
 
   const defaultWorkspace = useMemo(() => {
     if (currentCwd && currentCwd.trim()) return currentCwd.trim();
@@ -310,7 +311,8 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
   }, []);
 
   useEffect(() => {
-    if (form.mode === 'ai') {
+    // 空会话不自动滚到底部，否则会把空状态标题挤出可视区；仅在有消息时跟随最新回复。
+    if (form.mode === 'ai' && activeThread.messages.length > 0) {
       aiMessagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
   }, [activeThread.messages.length, aiSending, form.mode]);
@@ -434,20 +436,15 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
   ], [t]);
 
   // 弹出工作区选择器：本地回环直接呼起原生目录选择器，异地/失败时呼起 CwdPicker (仅赋值给任务本身，绝不写入侧栏)
-  const handlePickIsolatedWorkspace = async () => {
-    if (!isLoopbackHost(window.location.hostname)) {
-      setCwdPickerOpen(true);
-      return;
-    }
-    try {
-      const res = await pickNativeDirectory();
-      if (!res.canceled && res.path) {
-        setForm((prev) => ({ ...prev, cwd: stripExtendedPathPrefix(res.path!) }));
-      }
-    } catch {
-      setCwdPickerOpen(true);
-    }
-  };
+  const handlePickIsolatedWorkspace = () =>
+    pickDirectoryWithFallback({
+      isLoopback: isLoopbackHost(window.location.hostname),
+      inFlightRef: nativePickPendingRef,
+      onPicked: (path) => {
+        setForm((prev) => ({ ...prev, cwd: stripExtendedPathPrefix(path) }));
+      },
+      onFallback: () => setCwdPickerOpen(true),
+    });
 
   const handleAddTimePoint = () => {
     const clean = newTimeInput.trim();
@@ -700,7 +697,7 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
         </div>
 
         {/* 主体双栏内容 */}
-        <div class="modal-body git-webhook-body schedule-modal-body">
+        <div class={`modal-body git-webhook-body schedule-modal-body${form.mode === 'ai' ? ' schedule-ai-mode' : ''}`}>
           {/* 左侧：独立定时任务列表 */}
           <aside class="schedule-sidebar">
             <div class="schedule-sidebar-head">
@@ -919,8 +916,13 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                   {/* 目标工作区独占一行，完整展示路径并配备资源管理器图标 */}
                   <div class="schedule-ai-workspace-row">
                     <span class="schedule-ai-workspace-label">{t('schedules.workspaceLabel')}</span>
-                    <div class="schedule-ai-cwd-pill" title={form.cwd || defaultWorkspace}>
-                      <span class="schedule-ai-cwd-path">{form.cwd || defaultWorkspace}</span>
+                    <div class="schedule-ai-workspace-select">
+                      <Select
+                        class="git-adapter-select schedule-workspace-select"
+                        value={form.cwd}
+                        options={workspaceOptions}
+                        onChange={(v) => setForm((prev) => ({ ...prev, cwd: v }))}
+                      />
                     </div>
                     <button
                       type="button"

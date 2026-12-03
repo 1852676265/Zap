@@ -805,3 +805,128 @@ async fn same_round_resume_then_second_drop_opens_distinct_anchored_incidents() 
         "card1 必须在打开 card2 之前完成 Settled"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn open_retry_distinguishes_timeout_5xx_and_resets_pool_selectively() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zap_kernel::event::{NoticeKind, NoticeStatus};
+    use zap_kernel::provider::{ChatOptions, LlmProvider};
+    use zap_kernel::stream::ProviderError;
+    use zap_kernel::timeouts::TimeoutPolicy;
+
+    struct ScriptedOpenRetryProvider {
+        calls: AtomicUsize,
+        resets: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ScriptedOpenRetryProvider {
+        fn model_name(&self) -> &str {
+            "scripted-open-retry"
+        }
+
+        fn reset_connection_pool(&self) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn chat_stream(
+            &self,
+            _messages: &[zap_kernel::message::Message],
+            _tools: &[zap_kernel::tool::ToolDef],
+            _options: &ChatOptions,
+        ) -> Result<futures::stream::BoxStream<'static, StreamEvent>, ProviderError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            match n {
+                // 第 1 次：网关首字节超时（无 http_status，需重置连接池并提示超时）
+                0 => Err(ProviderError {
+                    retryable: true,
+                    message: "open failed: 等待首字节超过 180s(网关无响应)".into(),
+                    code: Some("open_timeout".into()),
+                    ..Default::default()
+                }),
+                // 第 2 次：上游 HTTP 502（有 http_status，不误拆健康连接池并提示 HTTP 502）
+                1 => Err(ProviderError {
+                    retryable: true,
+                    message: "Bad Gateway".into(),
+                    http_status: Some(502),
+                    ..Default::default()
+                }),
+                // 第 3 次：中流底层字节空闲超时（需重置连接池并提示流空闲超时）
+                2 => Ok(Box::pin(futures::stream::iter(vec![StreamEvent::Error(
+                    ProviderError {
+                        retryable: false,
+                        resumable: true,
+                        message: "stream idle timeout (375s)".into(),
+                        code: Some("stream_idle_timeout".into()),
+                        ..Default::default()
+                    },
+                )]))),
+                _ => Ok(Box::pin(futures::stream::iter(vec![
+                    StreamEvent::TextDelta("recovered".into()),
+                    StreamEvent::Done { truncated: false },
+                ]))),
+            }
+        }
+    }
+
+    let resets = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(ScriptedOpenRetryProvider {
+        calls: AtomicUsize::new(0),
+        resets: resets.clone(),
+    });
+    let mut policy = TimeoutPolicy::production();
+    policy.open = Duration::from_secs(180);
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(ToolRegistry::new().mount(&[] as &[&str]))
+        .timeouts(policy)
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+
+    let mut active_notices = Vec::new();
+    let mut completed = false;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::SystemNotice(n) if n.status == NoticeStatus::Active => {
+                    active_notices.push(n);
+                }
+                AgentEvent::TurnComplete { reason } => {
+                    assert_eq!(reason, zap_kernel::event::StopReason::Stopped);
+                    completed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("open/stream retry recovery must finish promptly in virtual time");
+
+    assert!(completed);
+
+    assert_eq!(
+        active_notices.len(),
+        3,
+        "应依次产生 3 条 Active 重试通知: {active_notices:#?}"
+    );
+    assert_eq!(active_notices[0].kind, NoticeKind::Timeout);
+    assert!(
+        active_notices[0].text.contains("180"),
+        "首字节超时提示应带超时秒数: {}",
+        active_notices[0].text
+    );
+    assert_eq!(active_notices[1].kind, NoticeKind::Retry);
+    assert!(
+        active_notices[1].text.contains("HTTP 502"),
+        "上游 502 提示应标明 HTTP 502: {}",
+        active_notices[1].text
+    );
+    assert_eq!(active_notices[2].kind, NoticeKind::Timeout);
+    assert_eq!(
+        resets.load(Ordering::SeqCst),
+        2,
+        "仅 open_timeout 与 stream_idle_timeout 应触发连接池重置，HTTP 502 不应误拆健康连接池"
+    );
+}

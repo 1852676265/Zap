@@ -18,6 +18,11 @@ use crate::provider::DEFAULT_USER_AGENT;
 
 const SHARED_REBUILD_COOLDOWN: Duration = Duration::from_secs(2);
 const MAX_CACHED_CLIENTS: usize = 64;
+/// 活跃流期间保活：每 30 秒发送 TCP / HTTP/2 保活探针，防止代理或 NAT 静默回收长耗时连接，
+/// 并在 20 秒无 PING 响应时尽快发现半开死连接，避免苦等 180s/360s 超时。
+const TCP_KEEPALIVE_SECS: u64 = 30;
+const HTTP2_KEEPALIVE_INTERVAL_SECS: u64 = 30;
+const HTTP2_KEEPALIVE_TIMEOUT_SECS: u64 = 20;
 
 /// Configuration key determining when two outbound callers may share one `reqwest::Client` pool.
 #[derive(Debug, Clone)]
@@ -260,6 +265,10 @@ fn build_http_client_attempt(
 ) -> Result<reqwest::Client, String> {
     let mut builder = crate::proxy::apply_async_proxy_policy(reqwest::Client::builder())
         .connect_timeout(spec.connect_timeout)
+        .tcp_keepalive(Duration::from_secs(TCP_KEEPALIVE_SECS))
+        .http2_keep_alive_interval(Some(Duration::from_secs(HTTP2_KEEPALIVE_INTERVAL_SECS)))
+        .http2_keep_alive_timeout(Duration::from_secs(HTTP2_KEEPALIVE_TIMEOUT_SECS))
+        .http2_keep_alive_while_idle(false)
         .user_agent(
             spec.user_agent
                 .as_deref()

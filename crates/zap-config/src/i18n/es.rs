@@ -199,6 +199,10 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         } else {
             format!("Conexión de red caída, reintento {attempt}/{max}")
         }.into(),
+        Msg::AgentRetryOpenTimeoutProgress { timeout_secs, attempt, max } =>
+            format!("Tiempo de espera de la puerta de enlace agotado (sin respuesta tras {timeout_secs}s), reintento {attempt}/{max}").into(),
+        Msg::AgentRetryServerErrorProgress { status, attempt, max } =>
+            format!("Error del servicio remoto (HTTP {status}), reintento {attempt}/{max}").into(),
         Msg::AgentRetryRecovered { attempts } =>
             format!("Conexión restablecida tras {attempts} reintento(s), continuando").into(),
         Msg::AgentStreamTimeoutTerminal =>

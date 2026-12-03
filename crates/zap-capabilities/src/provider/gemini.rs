@@ -126,8 +126,18 @@ impl LlmProvider for GeminiProvider {
         self.cfg.context_window
     }
 
+    fn excludes_reasoning_history(&self) -> bool {
+        self.policy == ReasoningPolicy::Exclude
+    }
+
     fn bind_session_id(&self, session_id: &str) {
         let _ = self.session_id.set(session_id.to_string());
+    }
+
+    fn reset_connection_pool(&self) {
+        let _ = self
+            .client
+            .rebuild(zap_config::tls::should_cap_url(&self.url));
     }
 
     async fn chat_stream(
@@ -150,7 +160,7 @@ impl LlmProvider for GeminiProvider {
         let s = async_stream::stream! {
             // 重试调度已统一到内核；本层只发一次流并上报失败分类。
             let resp = match open_stream(
-                &client.get(),
+                &client,
                 &url,
                 &body,
                 &api_key,
@@ -175,10 +185,12 @@ impl LlmProvider for GeminiProvider {
                 loop {
                     match tokio::time::timeout(idle, byte_stream.next()).await {
                         Err(_elapsed) => {
+                            let _ = client.rebuild(zap_config::tls::should_cap_url(&url));
                             yield StreamEvent::Error(ProviderError {
                                 retryable: false,
                                 resumable: true,
-                                message: "stream idle timeout".to_string(),
+                                message: format!("stream idle timeout ({}s)", idle.as_secs()),
+                                code: Some("stream_idle_timeout".to_string()),
                                 ..Default::default()
                             });
                             return;
@@ -200,6 +212,11 @@ impl LlmProvider for GeminiProvider {
                             return;
                         }
                         Ok(Some(Err(e))) => {
+                            if retry::is_stale_connection_error(&e)
+                                || retry::chain_has_tls_corruption(&e)
+                            {
+                                let _ = client.rebuild(zap_config::tls::should_cap_url(&url));
+                            }
                             yield StreamEvent::Error(ProviderError {
                                 retryable: false,
                                 resumable: true,
@@ -244,7 +261,7 @@ impl LlmProvider for GeminiProvider {
 }
 
 async fn open_stream(
-    client: &reqwest::Client,
+    client: &SwappableClient,
     url: &str,
     body: &Value,
     api_key: &str,
@@ -255,7 +272,8 @@ async fn open_stream(
 ) -> Result<reqwest::Response, ProviderError> {
     let mut attempt = 1u32;
     loop {
-        let mut req = client
+        let http = client.get();
+        let mut req = http
             .post(url)
             .header("Content-Type", "application/json")
             .json(body);
@@ -263,8 +281,10 @@ async fn open_stream(
             req = req.header("x-goog-api-key", api_key).bearer_auth(api_key);
         }
         req = super::apply_session_affinity(req, session_id);
+        let was_capped = zap_config::tls::should_cap_url(url);
         match super::retry::send_with_ttfb(req, open_timeout).await {
             super::retry::OpenSend::Timeout => {
+                let _ = client.rebuild(was_capped);
                 if attempt < policy.max_attempts {
                     tokio::time::sleep(retry::compute_backoff(attempt, policy)).await;
                     attempt += 1;
@@ -273,13 +293,19 @@ async fn open_stream(
                 return Err(super::retry::ttfb_timeout_error(open_timeout));
             }
             super::retry::OpenSend::Transport(e) => {
-                if retry::is_retryable_reqwest_error(&e) && attempt < policy.max_attempts {
+                let retryable = retry::is_retryable_reqwest_error(&e);
+                if retryable
+                    && (retry::is_stale_connection_error(&e) || retry::chain_has_tls_corruption(&e))
+                {
+                    let _ = client.rebuild(was_capped);
+                }
+                if retryable && attempt < policy.max_attempts {
                     tokio::time::sleep(retry::compute_backoff(attempt, policy)).await;
                     attempt += 1;
                     continue;
                 }
                 return Err(ProviderError {
-                    retryable: retry::is_retryable_reqwest_error(&e),
+                    retryable,
                     message: format!("gemini request failed: {}", retry::err_chain(&e)),
                     ..Default::default()
                 });

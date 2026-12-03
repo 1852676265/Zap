@@ -33,8 +33,16 @@ impl LlmProvider for UsageRecordingProvider {
         self.inner.context_window()
     }
 
+    fn excludes_reasoning_history(&self) -> bool {
+        self.inner.excludes_reasoning_history()
+    }
+
     fn bind_session_id(&self, session_id: &str) {
         self.inner.bind_session_id(session_id);
+    }
+
+    fn reset_connection_pool(&self) {
+        self.inner.reset_connection_pool();
     }
 
     async fn chat_stream(

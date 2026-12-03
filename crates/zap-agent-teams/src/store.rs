@@ -10,10 +10,11 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::schema::init_schema;
 use super::schema::open_connection;
 use super::types::{
-    clean_path_str, compute_and_assign_waves, domain_badge_cn, new_team_id, normalize_domain,
-    now_ts, truncate_chars_safe, RoleBindingPreset, TeamContract, TeamEvent, TeamGlobalConfig,
-    TeamImage, TeamProjectPreset, TeamRound, TeamRoundTaskSnapshot, TeamRun, TeamRunDetail,
-    TeamTask, HARD_CAP_MAX_REPAIRS, MAX_CONTRACT_CHARS, MAX_EXCERPT_CHARS,
+    clean_path_str, compute_and_assign_waves, domain_badge_cn, elapsed_secs_between,
+    merge_bound_projects, new_team_id, normalize_domain, now_ts, truncate_chars_safe,
+    PlanClarificationItem, RoleBindingPreset, TeamContract, TeamEvent, TeamGlobalConfig, TeamImage,
+    TeamProjectPreset, TeamRound, TeamRoundTaskSnapshot, TeamRun, TeamRunDetail, TeamTask,
+    HARD_CAP_MAX_REPAIRS, MAX_CONTRACT_CHARS, MAX_DELIVERED_SQL_CHARS, MAX_EXCERPT_CHARS,
 };
 
 pub(crate) struct TeamStoreInner {
@@ -96,9 +97,10 @@ fn reconcile_interrupted_runs_on_boot(conn: &Connection) {
             "UPDATE team_runs SET status = ?1, revision = revision + 1, updated_at = ?2 WHERE id = ?3",
             params![next_status, now, run_id],
         );
+        settle_running_tasks_duration_for_run_conn(conn, &run_id, &now);
         let _ = conn.execute(
             "UPDATE team_tasks
-             SET status = 'ready', attempt_id = '', updated_at = ?1
+             SET status = 'ready', attempt_id = '', active_started_at = '', updated_at = ?1
              WHERE run_id = ?2 AND status IN ('running', 'verifying', 'repairing')",
             params![now, run_id],
         );
@@ -349,6 +351,13 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamRun> {
         serde_json::from_str(&overrides_json).unwrap_or_default();
     let round_no_i64: i64 = r.get(26)?;
     let lead_agent_raw: String = r.get(27)?;
+    let clarifications_json: String = r.get(28).unwrap_or_else(|_| "[]".to_string());
+    let clarifications: Vec<PlanClarificationItem> =
+        serde_json::from_str(&clarifications_json).unwrap_or_default();
+    let bound_projects_json: String = r.get(29).unwrap_or_else(|_| "[]".to_string());
+    let bound_projects: Vec<TeamProjectPreset> =
+        serde_json::from_str(&bound_projects_json).unwrap_or_default();
+    let lead_session_id: String = r.get(30).unwrap_or_default();
     let lead_agent_id = if lead_agent_raw.trim().is_empty() {
         "none".to_string()
     } else {
@@ -363,6 +372,7 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamRun> {
         stage: r.get(14)?,
         requires_db: requires_db_i64 != 0,
         execution_plan: r.get(16)?,
+        clarifications,
         sql_schema_draft: r.get(17)?,
         interface_spec: r.get(18)?,
         delivery_sql: r.get(19)?,
@@ -372,6 +382,7 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamRun> {
         sql_session_id: r.get(24)?,
         prompt_overrides,
         goal_images,
+        bound_projects,
         revision: u64::try_from(rev.max(0)).unwrap_or(1),
         auto_verify: auto_verify != 0,
         max_repairs: u32::try_from(max_repairs.max(0))
@@ -379,6 +390,7 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamRun> {
             .min(HARD_CAP_MAX_REPAIRS),
         lead_model: r.get(8)?,
         lead_agent_id,
+        lead_session_id,
         current_round_no: u32::try_from(round_no_i64.max(1)).unwrap_or(1),
         source_triage_id: r.get(9)?,
         synthesis_report: r.get(10)?,
@@ -397,6 +409,7 @@ fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamTask> {
     let files_json: String = r.get(22)?;
     let images_json: String = r.get(31)?;
     let round_files_json: String = r.get(33)?;
+    let round_duration_i64: i64 = r.get(36).unwrap_or(0);
     Ok(TeamTask {
         id: r.get(0)?,
         run_id: r.get(1)?,
@@ -429,6 +442,10 @@ fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamTask> {
         verify_feedback: r.get(21)?,
         touched_files: serde_json::from_str(&files_json).unwrap_or_default(),
         round_touched_files: serde_json::from_str(&round_files_json).unwrap_or_default(),
+        delivered_sql: r.get(34)?,
+        rework_sql: r.get(35).unwrap_or_default(),
+        round_duration_secs: u64::try_from(round_duration_i64.max(0)).unwrap_or(0),
+        active_started_at: r.get(37).unwrap_or_default(),
         started_at: r.get(24)?,
         updated_at: r.get(25)?,
         finished_at: r.get(26)?,
@@ -443,7 +460,7 @@ pub(crate) fn list_runs_conn(conn: &Connection, limit: usize) -> Result<Vec<Team
                     lead_model, source_triage_id, synthesis_report, created_at, updated_at, finished_at,
                     stage, requires_db, execution_plan, sql_schema_draft, interface_spec, delivery_sql, goal_images_json,
                     sql_working_dir, sql_agent_id, sql_model, sql_session_id, prompt_overrides_json,
-                    current_round_no, lead_agent_id
+                    current_round_no, lead_agent_id, clarifications_json, bound_projects_json, lead_session_id
              FROM team_runs
              ORDER BY updated_at DESC
              LIMIT ?1",
@@ -461,7 +478,7 @@ pub(crate) fn load_run_conn(conn: &Connection, run_id: &str) -> Result<Option<Te
                 lead_model, source_triage_id, synthesis_report, created_at, updated_at, finished_at,
                 stage, requires_db, execution_plan, sql_schema_draft, interface_spec, delivery_sql, goal_images_json,
                 sql_working_dir, sql_agent_id, sql_model, sql_session_id, prompt_overrides_json,
-                current_round_no, lead_agent_id
+                current_round_no, lead_agent_id, clarifications_json, bound_projects_json, lead_session_id
          FROM team_runs
          WHERE id = ?1",
         params![run_id],
@@ -483,7 +500,7 @@ pub(crate) fn load_tasks_for_run_conn(
                     repair_count, contract_summary, last_output_excerpt, verify_verdict,
                     verify_feedback, touched_files_json, status, started_at, updated_at, finished_at,
                     project_slot_id, project_name, avatar_id, custom_prompt, images_json, revision_note,
-                    round_touched_files_json
+                    round_touched_files_json, delivered_sql, rework_sql, round_duration_secs, active_started_at
              FROM team_tasks
              WHERE run_id = ?1
              ORDER BY wave ASC, sort_order ASC",
@@ -503,7 +520,7 @@ pub(crate) fn load_task_conn(conn: &Connection, task_id: &str) -> Result<Option<
                 repair_count, contract_summary, last_output_excerpt, verify_verdict,
                 verify_feedback, touched_files_json, status, started_at, updated_at, finished_at,
                 project_slot_id, project_name, avatar_id, custom_prompt, images_json, revision_note,
-                round_touched_files_json
+                round_touched_files_json, delivered_sql, rework_sql, round_duration_secs, active_started_at
          FROM team_tasks
          WHERE id = ?1",
         params![task_id],
@@ -635,6 +652,114 @@ pub(crate) fn update_task_followup_result_conn(
     Ok(())
 }
 
+pub(crate) fn update_task_delivered_sql_conn(
+    conn: &Connection,
+    task_id: &str,
+    sql_script: &str,
+) -> Result<(), String> {
+    let clean_sql = sql_script.trim_start_matches('\u{feff}').trim();
+    if clean_sql.is_empty() {
+        return Ok(());
+    }
+    let bounded = if clean_sql.chars().count() > MAX_DELIVERED_SQL_CHARS {
+        clean_sql
+            .chars()
+            .take(MAX_DELIVERED_SQL_CHARS)
+            .collect::<String>()
+    } else {
+        clean_sql.to_string()
+    };
+    let now = now_ts();
+    conn.execute(
+        "UPDATE team_tasks SET delivered_sql = ?1, updated_at = ?2 WHERE id = ?3",
+        params![bounded, now, task_id],
+    )
+    .map_err(|e| e.to_string())?;
+    if let Ok(Some(t)) = load_task_conn(conn, task_id) {
+        let _ = conn.execute(
+            "UPDATE team_runs SET revision = revision + 1, updated_at = ?1 WHERE id = ?2",
+            params![now, t.run_id],
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn update_task_rework_sql_conn(
+    conn: &Connection,
+    task_id: &str,
+    rework_sql: &str,
+) -> Result<(), String> {
+    let clean_sql = rework_sql.trim_start_matches('\u{feff}').trim();
+    let bounded = if clean_sql.chars().count() > MAX_DELIVERED_SQL_CHARS {
+        clean_sql
+            .chars()
+            .take(MAX_DELIVERED_SQL_CHARS)
+            .collect::<String>()
+    } else {
+        clean_sql.to_string()
+    };
+    let now = now_ts();
+    conn.execute(
+        "UPDATE team_tasks SET rework_sql = ?1, updated_at = ?2 WHERE id = ?3",
+        params![bounded, now, task_id],
+    )
+    .map_err(|e| e.to_string())?;
+    if let Ok(Some(t)) = load_task_conn(conn, task_id) {
+        let _ = conn.execute(
+            "UPDATE team_runs SET revision = revision + 1, updated_at = ?1 WHERE id = ?2",
+            params![now, t.run_id],
+        );
+    }
+    Ok(())
+}
+
+/// 将指定任务单下所有仍在计时的活跃成员耗时结算到 `round_duration_secs` 并清空 `active_started_at`。
+pub(crate) fn settle_running_tasks_duration_for_run_conn(
+    conn: &Connection,
+    run_id: &str,
+    now: &str,
+) {
+    let Ok(tasks) = load_tasks_for_run_conn(conn, run_id) else {
+        return;
+    };
+    for t in tasks {
+        if !matches!(t.status.as_str(), "running" | "verifying" | "repairing") {
+            continue;
+        }
+        let delta = if !t.active_started_at.trim().is_empty() {
+            elapsed_secs_between(&t.active_started_at, now)
+        } else {
+            0
+        };
+        let next_dur = t.round_duration_secs.saturating_add(delta);
+        let _ = conn.execute(
+            "UPDATE team_tasks SET round_duration_secs = ?1, active_started_at = '' WHERE id = ?2",
+            params![next_dur as i64, t.id],
+        );
+    }
+}
+
+/// 直接累加某成员在当前期的实际运行秒数（用于独立补充回合等非主循环执行）。
+pub(crate) fn add_task_round_duration_secs_conn(
+    conn: &Connection,
+    task_id: &str,
+    delta_secs: u64,
+) -> Result<(), String> {
+    if delta_secs == 0 {
+        return Ok(());
+    }
+    let bounded = delta_secs.min(24 * 3600) as i64;
+    let now = now_ts();
+    conn.execute(
+        "UPDATE team_tasks
+         SET round_duration_secs = COALESCE(round_duration_secs, 0) + ?1, updated_at = ?2
+         WHERE id = ?3",
+        params![bounded, now, task_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub(crate) fn load_events_for_run_conn(
     conn: &Connection,
     run_id: &str,
@@ -673,6 +798,7 @@ fn row_to_round(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamRound> {
     let requires_db_i64: i64 = r.get(5)?;
     let tasks_json: String = r.get(11)?;
     let contracts_json: String = r.get(12)?;
+    let patches_json: String = r.get(15).unwrap_or_else(|_| "[]".into());
     Ok(TeamRound {
         round_no: u32::try_from(round_no_i64.max(1)).unwrap_or(1),
         title: r.get(1)?,
@@ -684,6 +810,7 @@ fn row_to_round(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamRound> {
         sql_schema_draft: r.get(7)?,
         interface_spec: r.get(8)?,
         delivery_sql: r.get(9)?,
+        rework_sql_patches: serde_json::from_str(&patches_json).unwrap_or_default(),
         synthesis_report: r.get(10)?,
         tasks: serde_json::from_str(&tasks_json).unwrap_or_default(),
         contracts: serde_json::from_str(&contracts_json).unwrap_or_default(),
@@ -701,7 +828,7 @@ pub(crate) fn load_rounds_for_run_conn(
             "SELECT round_no, title, requirement, status, stage, requires_db,
                     execution_plan, sql_schema_draft, interface_spec, delivery_sql,
                     synthesis_report, tasks_snapshot_json, contracts_snapshot_json,
-                    created_at, finished_at
+                    created_at, finished_at, rework_sql_patches_json
              FROM team_rounds
              WHERE run_id = ?1
              ORDER BY round_no ASC",
@@ -722,7 +849,7 @@ pub(crate) fn load_round_conn(
         "SELECT round_no, title, requirement, status, stage, requires_db,
                 execution_plan, sql_schema_draft, interface_spec, delivery_sql,
                 synthesis_report, tasks_snapshot_json, contracts_snapshot_json,
-                created_at, finished_at
+                created_at, finished_at, rework_sql_patches_json
          FROM team_rounds
          WHERE run_id = ?1 AND round_no = ?2",
         params![run_id, round_no.max(1) as i64],
@@ -739,17 +866,19 @@ pub(crate) fn upsert_round_conn(
 ) -> Result<(), String> {
     let tasks_json = serde_json::to_string(&round.tasks).unwrap_or_else(|_| "[]".into());
     let contracts_json = serde_json::to_string(&round.contracts).unwrap_or_else(|_| "[]".into());
+    let patches_json =
+        serde_json::to_string(&round.rework_sql_patches).unwrap_or_else(|_| "[]".into());
     conn.execute(
         "INSERT INTO team_rounds (
             run_id, round_no, title, requirement, status, stage, requires_db,
             execution_plan, sql_schema_draft, interface_spec, delivery_sql,
             synthesis_report, tasks_snapshot_json, contracts_snapshot_json,
-            created_at, finished_at
+            created_at, finished_at, rework_sql_patches_json
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7,
             ?8, ?9, ?10, ?11,
             ?12, ?13, ?14,
-            ?15, ?16
+            ?15, ?16, ?17
          )
          ON CONFLICT(run_id, round_no) DO UPDATE SET
             title = excluded.title,
@@ -765,7 +894,8 @@ pub(crate) fn upsert_round_conn(
             tasks_snapshot_json = excluded.tasks_snapshot_json,
             contracts_snapshot_json = excluded.contracts_snapshot_json,
             created_at = CASE WHEN excluded.created_at != '' THEN excluded.created_at ELSE team_rounds.created_at END,
-            finished_at = excluded.finished_at",
+            finished_at = excluded.finished_at,
+            rework_sql_patches_json = excluded.rework_sql_patches_json",
         params![
             run_id,
             round.round_no.max(1) as i64,
@@ -783,6 +913,7 @@ pub(crate) fn upsert_round_conn(
             contracts_json,
             round.created_at,
             round.finished_at,
+            patches_json,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -823,6 +954,9 @@ pub(crate) fn build_round_task_snapshot(
             verify_verdict: task.verify_verdict.clone(),
             verify_feedback: task.verify_feedback.clone(),
             touched_files: files,
+            duration_secs: task.round_duration_secs,
+            started_at: task.started_at.clone(),
+            finished_at: task.finished_at.clone(),
         }
     } else {
         TeamRoundTaskSnapshot {
@@ -844,6 +978,9 @@ pub(crate) fn build_round_task_snapshot(
             verify_verdict: String::new(),
             verify_feedback: String::new(),
             touched_files: Vec::new(),
+            duration_secs: 0,
+            started_at: String::new(),
+            finished_at: String::new(),
         }
     }
 }
@@ -1003,6 +1140,10 @@ pub(crate) fn ensure_completed_round_snapshot_conn(
                     String::new()
                 }
             }),
+        rework_sql_patches: existing
+            .as_ref()
+            .map(|r| r.rework_sql_patches.clone())
+            .unwrap_or_default(),
         synthesis_report: existing
             .as_ref()
             .map(|r| r.synthesis_report.clone())
@@ -1051,6 +1192,11 @@ pub(crate) fn create_run_with_tasks_conn(
     sanitized_overrides.retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
     let overrides_json =
         serde_json::to_string(&sanitized_overrides).unwrap_or_else(|_| "{}".into());
+    let clarifications_json =
+        serde_json::to_string(&run.clarifications).unwrap_or_else(|_| "[]".into());
+    let merged_bound_projects = merge_bound_projects(&run.bound_projects, tasks);
+    let bound_projects_json =
+        serde_json::to_string(&merged_bound_projects).unwrap_or_else(|_| "[]".into());
     let clean_sql_wd = clean_path_str(&run.sql_working_dir);
     let clean_sql_agent = if run.sql_agent_id.trim().is_empty() {
         "none"
@@ -1069,8 +1215,8 @@ pub(crate) fn create_run_with_tasks_conn(
             lead_model, source_triage_id, synthesis_report, created_at, updated_at, finished_at,
             stage, requires_db, execution_plan, sql_schema_draft, interface_spec, delivery_sql, goal_images_json,
             sql_working_dir, sql_agent_id, sql_model, sql_session_id, prompt_overrides_json,
-            current_round_no, lead_agent_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+            current_round_no, lead_agent_id, clarifications_json, bound_projects_json, lead_session_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)",
         params![
             run.id,
             run.title,
@@ -1100,6 +1246,9 @@ pub(crate) fn create_run_with_tasks_conn(
             overrides_json,
             run.current_round_no.max(1) as i64,
             clean_lead_agent,
+            clarifications_json,
+            bound_projects_json,
+            run.lead_session_id.trim(),
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -1125,14 +1274,14 @@ fn insert_task_row(conn: &Connection, task: &TeamTask) -> Result<(), String> {
             repair_count, contract_summary, last_output_excerpt, verify_verdict,
             verify_feedback, touched_files_json, started_at, updated_at, finished_at,
             project_slot_id, project_name, avatar_id, custom_prompt, images_json, revision_note,
-            round_touched_files_json
+            round_touched_files_json, delivered_sql, rework_sql, round_duration_secs, active_started_at
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11,
             ?12, ?13, ?14, ?15, ?16, ?17, ?18,
             ?19, ?20, ?21, ?22,
             ?23, ?24, ?25, ?26, ?27,
-            ?28, ?29, ?30, ?31, ?32, ?33, ?34
+            ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38
          )",
         params![
             task.id,
@@ -1173,6 +1322,10 @@ fn insert_task_row(conn: &Connection, task: &TeamTask) -> Result<(), String> {
             images_json,
             task.revision_note,
             round_files_json,
+            task.delivered_sql,
+            task.rework_sql,
+            task.round_duration_secs as i64,
+            task.active_started_at,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -1220,6 +1373,14 @@ fn task_for_draft(client: &TeamTask, old: Option<&TeamTask>, run_id: &str, now: 
     task.round_touched_files = retained
         .map(|t| t.round_touched_files.clone())
         .unwrap_or_default();
+    task.delivered_sql = retained
+        .map(|t| t.delivered_sql.clone())
+        .unwrap_or_default();
+    task.rework_sql = retained.map(|t| t.rework_sql.clone()).unwrap_or_default();
+    task.round_duration_secs = retained.map(|t| t.round_duration_secs).unwrap_or(0);
+    task.active_started_at = retained
+        .map(|t| t.active_started_at.clone())
+        .unwrap_or_default();
     task.revision_note = if client.revision_note.trim().is_empty() {
         retained
             .map(|t| t.revision_note.clone())
@@ -1242,6 +1403,7 @@ pub(crate) struct RunDraftExtras<'a> {
     pub(crate) interface_spec: Option<&'a str>,
     pub(crate) prompt_overrides: Option<&'a BTreeMap<String, String>>,
     pub(crate) lead_agent_id: Option<&'a str>,
+    pub(crate) clarifications: Option<&'a [PlanClarificationItem]>,
 }
 
 /// CAS 更新任务草稿（校验 `expected_revision`，仅允许在非 `running` 态下整单编辑任务拓扑）。
@@ -1303,6 +1465,9 @@ pub(crate) fn update_run_draft_cas_conn(
         sanitized.retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
         serde_json::to_string(&sanitized).unwrap_or_else(|_| "{}".into())
     });
+    let clarifications_val = extras
+        .clarifications
+        .map(|items| serde_json::to_string(items).unwrap_or_else(|_| "[]".into()));
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let old_tasks = load_tasks_for_run_conn(&tx, run_id)?;
     let sql_dir_changed = sql_wd_val
@@ -1320,6 +1485,7 @@ pub(crate) fn update_run_draft_cas_conn(
                  sql_session_id = CASE WHEN ?14 THEN '' ELSE sql_session_id END,
                  interface_spec = COALESCE(?15, interface_spec),
                  lead_agent_id = COALESCE(?16, lead_agent_id),
+                 clarifications_json = COALESCE(?17, clarifications_json),
                  revision = ?10, updated_at = ?11
              WHERE id = ?12 AND revision = ?13",
             params![
@@ -1339,6 +1505,7 @@ pub(crate) fn update_run_draft_cas_conn(
                 sql_dir_changed,
                 spec_val,
                 lead_aid_val,
+                clarifications_val,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -1391,6 +1558,39 @@ pub(crate) fn update_run_lead_agent_conn(
     Ok(())
 }
 
+/// 更新本单主控持久会话 ID；返回 `(是否命中并更新了任务单, 被替换的旧会话 ID)`。
+pub(crate) fn update_run_lead_session_conn(
+    conn: &Connection,
+    run_id: &str,
+    lead_session_id: &str,
+) -> Result<(bool, Option<String>), String> {
+    let rid = run_id.trim();
+    if rid.is_empty() {
+        return Ok((false, None));
+    }
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT lead_session_id FROM team_runs WHERE id = ?1",
+            params![rid],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(prev_raw) = existing else {
+        return Ok((false, None));
+    };
+    let next_sid = lead_session_id.trim();
+    let prev_sid = prev_raw.trim().to_string();
+    let now = now_ts();
+    conn.execute(
+        "UPDATE team_runs SET lead_session_id = ?1, updated_at = ?2 WHERE id = ?3",
+        params![next_sid, now, rid],
+    )
+    .map_err(|e| e.to_string())?;
+    let replaced = (!prev_sid.is_empty() && prev_sid != next_sid).then_some(prev_sid);
+    Ok((true, replaced))
+}
+
 pub(crate) fn set_run_status_conn(
     conn: &Connection,
     run_id: &str,
@@ -1434,15 +1634,19 @@ pub(crate) fn update_run_design_conn(
     requires_db: bool,
     execution_plan: &str,
     sql_schema_draft: &str,
+    clarifications: Option<&[PlanClarificationItem]>,
     tasks: Option<&[TeamTask]>,
 ) -> Result<(), String> {
     let now = now_ts();
+    let clar_json =
+        clarifications.map(|items| serde_json::to_string(items).unwrap_or_else(|_| "[]".into()));
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
         tx.execute(
             "UPDATE team_runs
              SET title = ?1, status = ?2, stage = ?3, requires_db = ?4,
                  execution_plan = ?5, sql_schema_draft = ?6,
+                 clarifications_json = COALESCE(?9, clarifications_json),
                  revision = revision + 1, updated_at = ?7
              WHERE id = ?8",
             params![
@@ -1454,6 +1658,7 @@ pub(crate) fn update_run_design_conn(
                 sql_schema_draft,
                 now,
                 run_id,
+                clar_json,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -1462,6 +1667,7 @@ pub(crate) fn update_run_design_conn(
             "UPDATE team_runs
              SET status = ?1, stage = ?2, requires_db = ?3,
                  execution_plan = ?4, sql_schema_draft = ?5,
+                 clarifications_json = COALESCE(?8, clarifications_json),
                  revision = revision + 1, updated_at = ?6
              WHERE id = ?7",
             params![
@@ -1472,6 +1678,7 @@ pub(crate) fn update_run_design_conn(
                 sql_schema_draft,
                 now,
                 run_id,
+                clar_json,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -1676,6 +1883,10 @@ pub(crate) fn append_tasks_to_run_conn(
         t.verify_feedback.clear();
         t.touched_files.clear();
         t.round_touched_files.clear();
+        t.delivered_sql.clear();
+        t.rework_sql.clear();
+        t.round_duration_secs = 0;
+        t.active_started_at.clear();
         t.started_at.clear();
         t.finished_at.clear();
         t.updated_at = now.clone();
@@ -1726,15 +1937,19 @@ pub(crate) fn append_tasks_to_run_conn(
             (cur.status.as_str(), cur.stage.as_str())
         };
 
+    let next_bound_projects = merge_bound_projects(&cur.bound_projects, &combined);
+    let bound_projects_json =
+        serde_json::to_string(&next_bound_projects).unwrap_or_else(|_| "[]".into());
     let next_rev = cur.revision.saturating_add(1);
     tx.execute(
         "UPDATE team_runs
-         SET status = ?1, stage = ?2, interface_spec = ?3, revision = ?4, updated_at = ?5
-         WHERE id = ?6",
+         SET status = ?1, stage = ?2, interface_spec = ?3, bound_projects_json = ?4, revision = ?5, updated_at = ?6
+         WHERE id = ?7",
         params![
             next_status,
             next_stage,
             next_spec,
+            bound_projects_json,
             next_rev as i64,
             now,
             run_id
@@ -1793,10 +2008,34 @@ pub(crate) struct RevisionRoundOptions {
     pub(crate) sql_note: Option<String>,
     /// 当当前期已 `completed` 时，若为 `true` 则在当前期原地返工修订（不递增 `current_round_no`，保留本期已改动文件与原始期次需求，并在完成后覆盖更新当前期快照）。
     pub(crate) in_place_rework: bool,
+    /// 是否为本次选中的改造目标成员清空旧 `session_id` 以开启全新独立子会话并清理其旧会话。
+    /// 当开启新一期（`starting_new_round == true`）时始终强制轮换全部旧会话；
+    /// 非新一期（如当前期失败/暂停定向修改或原地返工）时，按该开关决定是否对选中成员轮换新会话。
+    pub(crate) fresh_sessions: bool,
+    /// 本轮原子新增的协同成员（在封存上期快照之后、同一事务内插入，避免先调 `append_tasks` 改脏 `run.status` 导致无法判定开启新一期）。
+    pub(crate) new_tasks: Vec<TeamTask>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RetiredSessionRef {
+    pub(crate) session_id: String,
+    pub(crate) project_hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ScheduleRevisionOutcome {
+    #[allow(dead_code)]
+    pub(crate) revision: u64,
+    pub(crate) starting_new_round: bool,
+    pub(crate) next_round_no: u32,
+    pub(crate) retired_sessions: Vec<RetiredSessionRef>,
+    pub(crate) created_task_ids: Vec<String>,
 }
 
 /// 安排单成员定向改造或跨成员联动变更：
-/// - 若当前期已 `completed`，先确保当前期已快照落库到 `team_rounds`，再将 `current_round_no += 1` 创建新一期；
+/// - 若当前期已 `completed` 且非原地返工（开启新一期）：先确保当前期已快照落库到 `team_rounds`，递增 `current_round_no += 1`，
+///   收集并清空之前各期与所有成员的旧 `session_id`（保留单调递增的 `attempt` 与既有产出文件），使新一期每个参与成员开启全新独立会话并删除无用的历史期会话；
 /// - 仅重置本次受影响成员的状态为 `pending`、清零其 `round_touched_files_json = '[]'` 并写入 `revision_note`（与可选附图、追加前置依赖）；
 /// - 其余未勾选成员的 `completed` 状态与既有成果完整保留；
 /// - 校验 DAG 无环并自动重算波次，确保下游联动成员等上游改完再开工。
@@ -1809,7 +2048,7 @@ pub(crate) fn schedule_revision_conn(
     replace_interface_spec: Option<&str>,
     auto_start: bool,
     round_opts: &RevisionRoundOptions,
-) -> Result<u64, String> {
+) -> Result<ScheduleRevisionOutcome, String> {
     if targets.is_empty() {
         return Err("请至少选择一位需要修改或联动的成员".to_string());
     }
@@ -1823,7 +2062,9 @@ pub(crate) fn schedule_revision_conn(
     let all_contracts = load_contracts_for_run_conn(&tx, run_id)?;
     let in_place_rework = round_opts.in_place_rework;
     let starting_new_round = cur.status == "completed" && !in_place_rework;
+    let rotate_target_sessions = starting_new_round || round_opts.fresh_sessions;
     if starting_new_round {
+        // 先用旧期既有成员封存上一期快照，再插入本轮新增成员，避免新成员污染历史快照
         ensure_completed_round_snapshot_conn(&tx, &cur, &all_tasks, &all_contracts)?;
     }
     let next_round_no = if starting_new_round {
@@ -1837,17 +2078,151 @@ pub(crate) fn schedule_revision_conn(
         None
     };
 
+    let now = now_ts();
+    let existing_ids: std::collections::HashSet<String> =
+        all_tasks.iter().map(|t| t.id.clone()).collect();
+    let mut added_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut created_task_ids: Vec<String> = Vec::new();
+    let mut id_remap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for raw in &round_opts.new_tasks {
+        let mut t = raw.clone();
+        let orig_id = t.id.trim().to_string();
+        if orig_id.is_empty() || existing_ids.contains(&orig_id) || added_ids.contains(&orig_id) {
+            t.id = new_team_id("tsk");
+        } else {
+            t.id = orig_id.clone();
+        }
+        if !orig_id.is_empty() && orig_id != t.id {
+            id_remap.insert(orig_id, t.id.clone());
+        }
+        added_ids.insert(t.id.clone());
+        created_task_ids.push(t.id.clone());
+        t.run_id = run_id.to_string();
+        t.domain = normalize_domain(&t.domain);
+        t.working_dir = clean_path_str(&t.working_dir);
+        t.images.truncate(4);
+        t.revision_note.clear();
+        t.status = "pending".to_string();
+        t.attempt = 0;
+        t.attempt_id.clear();
+        t.repair_count = 0;
+        t.session_id.clear();
+        t.contract_summary.clear();
+        t.last_output_excerpt.clear();
+        t.verify_verdict.clear();
+        t.verify_feedback.clear();
+        t.touched_files.clear();
+        t.round_touched_files.clear();
+        t.delivered_sql.clear();
+        t.rework_sql.clear();
+        t.round_duration_secs = 0;
+        t.active_started_at.clear();
+        t.started_at.clear();
+        t.finished_at.clear();
+        t.updated_at = now.clone();
+        all_tasks.push(t);
+    }
+    if !id_remap.is_empty() {
+        for t in &mut all_tasks {
+            if added_ids.contains(&t.id) {
+                for dep in &mut t.depends_on {
+                    if let Some(mapped) = id_remap.get(dep.as_str()) {
+                        *dep = mapped.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    let remap_id = |raw: &str| -> String {
+        let s = raw.trim();
+        id_remap.get(s).cloned().unwrap_or_else(|| s.to_string())
+    };
+    let target_id_set: std::collections::HashSet<String> = targets
+        .iter()
+        .map(|spec| remap_id(&spec.task_id))
+        .filter(|id| !id.is_empty())
+        .collect();
+
+    // 收集需要清理的旧会话（去重并尽量保留 project_hash 加速定位删除）
+    let mut retired_map: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut record_retired = |sid: &str, hash: &str| {
+        let s = sid.trim();
+        if s.is_empty() {
+            return;
+        }
+        let h = hash.trim();
+        let entry = retired_map.entry(s.to_string()).or_default();
+        if entry.is_empty() && !h.is_empty() {
+            *entry = h.to_string();
+        }
+    };
+
+    let mut active_keep_sessions: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    if starting_new_round {
+        if !cur.sql_session_id.trim().is_empty() {
+            record_retired(&cur.sql_session_id, "");
+        }
+        for t in &all_tasks {
+            if !t.session_id.trim().is_empty() {
+                record_retired(&t.session_id, &t.project_hash);
+            }
+        }
+    } else {
+        if !cur.sql_session_id.trim().is_empty() {
+            active_keep_sessions.insert(cur.sql_session_id.trim().to_string());
+        }
+        for t in &all_tasks {
+            let sid = t.session_id.trim();
+            if sid.is_empty() {
+                continue;
+            }
+            if rotate_target_sessions && target_id_set.contains(&t.id) {
+                record_retired(sid, &t.project_hash);
+            } else {
+                active_keep_sessions.insert(sid.to_string());
+            }
+        }
+    }
+
+    // 清理所有早于当前期的历史存档快照中的旧 session_id（保留全部交付报告、改表 SQL 与改动文件清单）
+    let mut historical_rounds = load_rounds_for_run_conn(&tx, run_id)?;
+    for rd in &mut historical_rounds {
+        if rd.round_no >= next_round_no {
+            continue;
+        }
+        let mut rd_dirty = false;
+        for rt in &mut rd.tasks {
+            let sid = rt.session_id.trim().to_string();
+            if !sid.is_empty() && !active_keep_sessions.contains(&sid) {
+                let known_hash = all_tasks
+                    .iter()
+                    .find(|t| t.id == rt.id && t.session_id.trim() == sid)
+                    .map(|t| t.project_hash.as_str())
+                    .unwrap_or("");
+                record_retired(&sid, known_hash);
+                rt.session_id.clear();
+                rd_dirty = true;
+            }
+        }
+        if rd_dirty {
+            upsert_round_conn(&tx, run_id, rd)?;
+        }
+    }
+
     let valid_ids: std::collections::HashSet<String> =
         all_tasks.iter().map(|t| t.id.clone()).collect();
-    let now = now_ts();
     let mut updated_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut target_notes: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     let mut target_titles: Vec<String> = Vec::new();
     let mut summary_details: Vec<String> = Vec::new();
+    let mut single_target_real_id: String = String::new();
 
     for spec in targets {
-        let tid = spec.task_id.trim();
+        let tid = remap_id(&spec.task_id);
         let note = spec.note.trim();
         if tid.is_empty() || note.is_empty() {
             return Err("每个需要改造的成员都必须指定 taskId 与修改说明".to_string());
@@ -1865,6 +2240,9 @@ pub(crate) fn schedule_revision_conn(
         if !updated_ids.insert(task.id.clone()) {
             return Err(format!("成员「{}」重复出现在改造列表中", task.title));
         }
+        if single_target_real_id.is_empty() {
+            single_target_real_id = task.id.clone();
+        }
         target_notes.insert(task.id.clone(), note.to_string());
         task.status = "pending".to_string();
         task.attempt_id.clear();
@@ -1872,8 +2250,16 @@ pub(crate) fn schedule_revision_conn(
         task.verify_verdict.clear();
         task.verify_feedback.clear();
         task.revision_note = note.to_string();
+        task.rework_sql.clear();
+        task.active_started_at.clear();
+        task.finished_at.clear();
+        if starting_new_round {
+            task.round_duration_secs = 0;
+            task.started_at.clear();
+        }
         if !in_place_rework {
             task.round_touched_files.clear();
+            task.delivered_sql.clear();
         }
         task.updated_at = now.clone();
         if spec.replace_images {
@@ -1885,15 +2271,17 @@ pub(crate) fn schedule_revision_conn(
                 }
                 task.images.push(im.clone());
             }
+        } else if starting_new_round {
+            task.images.clear();
         }
         for dep in &spec.extra_depends_on {
-            let dep_id = dep.trim();
+            let dep_id = remap_id(dep);
             if !dep_id.is_empty()
                 && dep_id != task.id
-                && valid_ids.contains(dep_id)
-                && !task.depends_on.iter().any(|d| d == dep_id)
+                && valid_ids.contains(&dep_id)
+                && !task.depends_on.iter().any(|d| d == &dep_id)
             {
-                task.depends_on.push(dep_id.to_string());
+                task.depends_on.push(dep_id);
             }
         }
         let label = if task.project_name.trim().is_empty() {
@@ -1907,8 +2295,19 @@ pub(crate) fn schedule_revision_conn(
 
     let _ = compute_and_assign_waves(&mut all_tasks)?;
 
+    // 开启新一期时清空所有任务的旧期 session_id / project_hash；
+    // 同一期定向修改且启用 fresh_sessions 时，仅清空本次选中改造目标的 session_id / project_hash。
+    for task in &mut all_tasks {
+        if starting_new_round || (rotate_target_sessions && updated_ids.contains(&task.id)) {
+            task.session_id.clear();
+            task.project_hash.clear();
+        }
+    }
+
     for task in &all_tasks {
-        if updated_ids.contains(&task.id) {
+        if added_ids.contains(&task.id) {
+            insert_task_row(&tx, task)?;
+        } else if updated_ids.contains(&task.id) {
             let deps_json = serde_json::to_string(&task.depends_on).unwrap_or_else(|_| "[]".into());
             let images_json = serde_json::to_string(&task.images).unwrap_or_else(|_| "[]".into());
             let round_files_json = if in_place_rework {
@@ -1916,24 +2315,71 @@ pub(crate) fn schedule_revision_conn(
             } else {
                 "[]".to_string()
             };
+            let round_delivered_sql = if in_place_rework {
+                task.delivered_sql.as_str()
+            } else {
+                ""
+            };
+            if rotate_target_sessions {
+                tx.execute(
+                    "UPDATE team_tasks
+                     SET depends_on_json = ?1, wave = ?2, sort_order = ?3,
+                         status = 'pending', session_id = '', project_hash = '',
+                         attempt_id = '', repair_count = 0,
+                         verify_verdict = '', verify_feedback = '',
+                         revision_note = ?4, images_json = ?5,
+                         round_touched_files_json = ?6, delivered_sql = ?7,
+                         rework_sql = '', round_duration_secs = ?10,
+                         active_started_at = '', started_at = ?11, finished_at = '',
+                         updated_at = ?8
+                     WHERE id = ?9",
+                    params![
+                        deps_json,
+                        task.wave as i64,
+                        task.sort_order as i64,
+                        task.revision_note,
+                        images_json,
+                        round_files_json,
+                        round_delivered_sql,
+                        now,
+                        task.id,
+                        task.round_duration_secs as i64,
+                        task.started_at,
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                tx.execute(
+                    "UPDATE team_tasks
+                     SET depends_on_json = ?1, wave = ?2, sort_order = ?3,
+                         status = 'pending', attempt_id = '', repair_count = 0,
+                         verify_verdict = '', verify_feedback = '',
+                         revision_note = ?4, images_json = ?5,
+                         round_touched_files_json = ?6, delivered_sql = ?7,
+                         rework_sql = '', round_duration_secs = ?10,
+                         active_started_at = '', started_at = ?11, finished_at = '',
+                         updated_at = ?8
+                     WHERE id = ?9",
+                    params![
+                        deps_json,
+                        task.wave as i64,
+                        task.sort_order as i64,
+                        task.revision_note,
+                        images_json,
+                        round_files_json,
+                        round_delivered_sql,
+                        now,
+                        task.id,
+                        task.round_duration_secs as i64,
+                        task.started_at,
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        } else if starting_new_round {
             tx.execute(
-                "UPDATE team_tasks
-                 SET depends_on_json = ?1, wave = ?2, sort_order = ?3,
-                     status = 'pending', attempt_id = '', repair_count = 0,
-                     verify_verdict = '', verify_feedback = '',
-                     revision_note = ?4, images_json = ?5,
-                     round_touched_files_json = ?6, updated_at = ?7
-                 WHERE id = ?8",
-                params![
-                    deps_json,
-                    task.wave as i64,
-                    task.sort_order as i64,
-                    task.revision_note,
-                    images_json,
-                    round_files_json,
-                    now,
-                    task.id,
-                ],
+                "UPDATE team_tasks SET wave = ?1, sort_order = ?2, session_id = '', project_hash = '' WHERE id = ?3",
+                params![task.wave as i64, task.sort_order as i64, task.id],
             )
             .map_err(|e| e.to_string())?;
         } else {
@@ -1994,21 +2440,27 @@ pub(crate) fn schedule_revision_conn(
     } else {
         "team_binding"
     };
+    let next_bound_projects = merge_bound_projects(&cur.bound_projects, &all_tasks);
+    let bound_projects_json =
+        serde_json::to_string(&next_bound_projects).unwrap_or_else(|_| "[]".into());
     let next_rev = cur.revision.saturating_add(1);
 
     tx.execute(
         "UPDATE team_runs
          SET status = ?1, stage = ?2, interface_spec = ?3,
              requires_db = ?4, sql_schema_draft = ?5,
-             current_round_no = ?6, revision = ?7, updated_at = ?8
-         WHERE id = ?9",
+             sql_session_id = CASE WHEN ?6 THEN '' ELSE sql_session_id END,
+             current_round_no = ?7, bound_projects_json = ?8, revision = ?9, updated_at = ?10
+         WHERE id = ?11",
         params![
             next_status,
             next_stage,
             next_spec,
             i64::from(next_run_requires_db),
             next_run_sql_draft,
+            i64::from(starting_new_round),
             next_round_no as i64,
+            bound_projects_json,
             next_rev as i64,
             now,
             run_id
@@ -2145,6 +2597,10 @@ pub(crate) fn schedule_revision_conn(
             .as_ref()
             .map(|r| r.delivery_sql.clone())
             .unwrap_or_default(),
+        rework_sql_patches: existing_round
+            .as_ref()
+            .map(|r| r.rework_sql_patches.clone())
+            .unwrap_or_default(),
         synthesis_report: String::new(),
         tasks: round_tasks,
         contracts: existing_round
@@ -2156,12 +2612,39 @@ pub(crate) fn schedule_revision_conn(
     };
     upsert_round_conn(&tx, run_id, &new_round)?;
 
+    if !added_ids.is_empty() {
+        let names: Vec<String> = all_tasks
+            .iter()
+            .filter(|t| added_ids.contains(&t.id))
+            .map(|t| {
+                if t.project_name.trim().is_empty() {
+                    format!("{} (Wave {})", t.title, t.wave)
+                } else {
+                    format!("{} · {} (Wave {})", t.project_name, t.title, t.wave)
+                }
+            })
+            .collect();
+        let _ = append_event_conn(
+            &tx,
+            run_id,
+            "task_inserted",
+            "",
+            "user",
+            &format!(
+                "本轮新增 {} 位协同成员：{}",
+                added_ids.len(),
+                names.join("、")
+            ),
+            interface_spec_addition.unwrap_or(""),
+        );
+    }
+
     let _ = append_event_conn(
         &tx,
         run_id,
         "revision_scheduled",
         if targets.len() == 1 {
-            targets[0].task_id.as_str()
+            single_target_real_id.as_str()
         } else {
             ""
         },
@@ -2187,7 +2670,20 @@ pub(crate) fn schedule_revision_conn(
     );
 
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(next_rev)
+    let retired_sessions: Vec<RetiredSessionRef> = retired_map
+        .into_iter()
+        .map(|(session_id, project_hash)| RetiredSessionRef {
+            session_id,
+            project_hash,
+        })
+        .collect();
+    Ok(ScheduleRevisionOutcome {
+        revision: next_rev,
+        starting_new_round,
+        next_round_no,
+        retired_sessions,
+        created_task_ids,
+    })
 }
 
 pub(crate) fn update_run_stage_conn(
@@ -2375,7 +2871,7 @@ pub(crate) fn claim_task_attempt_conn(
     conn.execute(
         "UPDATE team_tasks
          SET status = ?1, session_id = ?2, project_hash = ?3,
-             attempt = ?4, attempt_id = ?5, started_at = ?6, updated_at = ?7
+             attempt = ?4, attempt_id = ?5, started_at = ?6, active_started_at = ?7, updated_at = ?7
          WHERE id = ?8",
         params![
             status,
@@ -2413,17 +2909,30 @@ pub(crate) fn finish_task_fenced_conn(
     round_touched_files: &[String],
 ) -> Result<bool, String> {
     let now = now_ts();
-    let finished = if matches!(status, "completed" | "failed" | "cancelled") {
-        now.as_str()
-    } else {
-        ""
-    };
+    let is_terminal = matches!(status, "completed" | "failed" | "cancelled");
+    let finished = if is_terminal { now.as_str() } else { "" };
     let clean_excerpt = truncate_chars_safe(excerpt, MAX_EXCERPT_CHARS);
     let files_json = serde_json::to_string(touched_files).unwrap_or_else(|_| "[]".into());
     let round_files_json =
         serde_json::to_string(round_touched_files).unwrap_or_else(|_| "[]".into());
+    let cur_task_opt = load_task_conn(conn, task_id).ok().flatten();
+    let (next_round_duration_secs, next_active_started_at) =
+        if let Some(cur) = cur_task_opt.as_ref() {
+            if is_terminal {
+                let delta = if !cur.active_started_at.trim().is_empty() {
+                    elapsed_secs_between(&cur.active_started_at, &now)
+                } else {
+                    0
+                };
+                (cur.round_duration_secs.saturating_add(delta), String::new())
+            } else {
+                (cur.round_duration_secs, cur.active_started_at.clone())
+            }
+        } else {
+            (0u64, String::new())
+        };
     let (next_desc, clear_revision) = if status == "completed" {
-        if let Ok(Some(cur)) = load_task_conn(conn, task_id) {
+        if let Some(cur) = cur_task_opt.as_ref() {
             if !cur.revision_note.trim().is_empty() {
                 let archive = format!(
                     "[已完成改造 {now}] {}",
@@ -2453,7 +2962,8 @@ pub(crate) fn finish_task_fenced_conn(
                  touched_files_json = ?7, round_touched_files_json = ?14, updated_at = ?8,
                  finished_at = CASE WHEN ?9 != '' THEN ?9 ELSE finished_at END,
                  description = COALESCE(?12, description),
-                 revision_note = CASE WHEN ?13 THEN '' ELSE revision_note END
+                 revision_note = CASE WHEN ?13 THEN '' ELSE revision_note END,
+                 round_duration_secs = ?15, active_started_at = ?16
              WHERE id = ?10 AND attempt_id = ?11",
             params![
                 status,
@@ -2470,6 +2980,8 @@ pub(crate) fn finish_task_fenced_conn(
                 next_desc,
                 clear_revision,
                 round_files_json,
+                next_round_duration_secs as i64,
+                next_active_started_at,
             ],
         )
         .map_err(|e| e.to_string())?
@@ -2481,7 +2993,8 @@ pub(crate) fn finish_task_fenced_conn(
                  touched_files_json = ?6, round_touched_files_json = ?13, updated_at = ?7,
                  finished_at = CASE WHEN ?8 != '' THEN ?8 ELSE finished_at END,
                  description = COALESCE(?11, description),
-                 revision_note = CASE WHEN ?12 THEN '' ELSE revision_note END
+                 revision_note = CASE WHEN ?12 THEN '' ELSE revision_note END,
+                 round_duration_secs = ?14, active_started_at = ?15
              WHERE id = ?9 AND attempt_id = ?10",
             params![
                 status,
@@ -2497,6 +3010,8 @@ pub(crate) fn finish_task_fenced_conn(
                 next_desc,
                 clear_revision,
                 round_files_json,
+                next_round_duration_secs as i64,
+                next_active_started_at,
             ],
         )
         .map_err(|e| e.to_string())?
@@ -2650,13 +3165,21 @@ pub(crate) fn route_qa_rework_fenced_conn(
         retest_lines.join("\n")
     );
 
+    let qa_delta = if !qa_cur.active_started_at.trim().is_empty() {
+        elapsed_secs_between(&qa_cur.active_started_at, &now)
+    } else {
+        0
+    };
+    let next_qa_duration_secs = qa_cur.round_duration_secs.saturating_add(qa_delta);
+
     let changed = tx
         .execute(
             "UPDATE team_tasks
              SET status = 'pending', attempt_id = '', repair_count = ?1,
                  last_output_excerpt = ?2, verify_verdict = 'routed_rework',
                  verify_feedback = ?3, revision_note = ?4,
-                 touched_files_json = ?5, round_touched_files_json = ?6, updated_at = ?7
+                 touched_files_json = ?5, round_touched_files_json = ?6,
+                 round_duration_secs = ?10, active_started_at = '', updated_at = ?7
              WHERE id = ?8 AND attempt_id = ?9",
             params![
                 next_qa_round as i64,
@@ -2668,6 +3191,7 @@ pub(crate) fn route_qa_rework_fenced_conn(
                 now,
                 qa_task_id,
                 expected_qa_attempt_id,
+                next_qa_duration_secs as i64,
             ],
         )
         .map_err(|e| e.to_string())?;

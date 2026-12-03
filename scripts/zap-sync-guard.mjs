@@ -113,6 +113,19 @@ check('WebUI critical entry points, context menus, and right panel resizer stay 
   assert.doesNotMatch(pluginRegistry + pluginKernel, /agent-teams|neural-memory|teams:|neural:/);
 });
 
+check('WebUI and daemon keep dual X-Zap-Client / X-JeikCode-Client & server-time headers aligned', () => {
+  const daemonLib = read('crates/zap-daemon/src/lib.rs');
+  const apiTs = read('webui/src/api.ts');
+
+  assert.match(daemonLib, /\.get\("x-zap-client"\)\s*\.or_else\(\|\|\s*req\.headers\(\)\.get\("x-jeikcode-client"\)\)/);
+  assert.match(daemonLib, /HeaderName::from_static\("x-zap-client"\)/);
+  assert.match(daemonLib, /HeaderName::from_static\("x-jeikcode-client"\)/);
+  assert.match(daemonLib, /HeaderName::from_static\(SESSION_SERVER_TIME_HEADER\)/);
+  assert.match(apiTs, /'X-Zap-Client':\s*'webui'/);
+  assert.match(apiTs, /'X-JeikCode-Client':\s*'webui'/);
+  assert.match(apiTs, /resp\.headers\.get\('x-zap-server-time'\)/);
+});
+
 let failed = 0;
 for (const { name, fn } of checks) {
   try {

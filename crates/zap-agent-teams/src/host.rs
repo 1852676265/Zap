@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use zap_coding::{CodingProviderFactory, DefaultCodingProviderFactory};
 use zap_config::Config;
+use zap_kernel::message::Message;
 
 #[derive(Clone, Debug)]
 pub struct HostProjectInfo {
@@ -33,6 +34,35 @@ pub struct HostChildTurnRequest {
     pub session_title: Option<String>,
 }
 
+/// 子会话实时执行轨迹事件（供主控异步分析作业向前端实时推送工具调用、思考片段与阶段状态）。
+#[derive(Clone, Debug)]
+pub enum HostChildTurnEvent {
+    RuntimeInfo {
+        provider: String,
+        model: String,
+    },
+    ReasoningDelta(String),
+    TextDelta(String),
+    ToolStarted {
+        id: String,
+        name: String,
+        arguments: String,
+    },
+    ToolFinished {
+        id: String,
+        success: bool,
+    },
+    ToolResult {
+        id: String,
+        name: String,
+        output: String,
+        success: bool,
+        duration_ms: u64,
+    },
+}
+
+pub type HostChildTurnObserver = Arc<dyn Fn(HostChildTurnEvent) + Send + Sync>;
+
 #[async_trait::async_trait]
 pub trait TeamHost: Send + Sync + 'static {
     async fn current_working_dir(&self) -> PathBuf;
@@ -44,6 +74,37 @@ pub trait TeamHost: Send + Sync + 'static {
         req: HostChildTurnRequest,
         cancel: CancellationToken,
     ) -> Result<(String, Vec<String>), String>;
+    /// 带实时事件观察者的子会话执行入口（默认回退到 `run_child_turn`，不破坏测试桩）。
+    async fn run_child_turn_observed(
+        &self,
+        req: HostChildTurnRequest,
+        cancel: CancellationToken,
+        _observer: Option<HostChildTurnObserver>,
+    ) -> Result<(String, Vec<String>), String> {
+        self.run_child_turn(req, cancel).await
+    }
+    async fn is_session_busy(&self, _session_id: &str) -> bool {
+        false
+    }
+    /// 主动停止并等待指定子会话退出活跃态（供暂停/终止任务单或超时收尾时避免立即重入触发 SessionBusy）。
+    async fn stop_session(&self, _session_id: &str, _timeout: std::time::Duration) -> bool {
+        true
+    }
+    fn load_session_messages(
+        &self,
+        _session_id: &str,
+        _working_dir: &Path,
+    ) -> Result<Vec<Message>, String> {
+        Err("当前宿主未启用原生会话快照读取".to_string())
+    }
+    /// 安全删除一个已不再使用的团队历史子会话（返回 `Ok(true)` 表示已删除，`Ok(false)` 表示不存在或跳过）。
+    async fn delete_session(
+        &self,
+        _session_id: &str,
+        _project_hash: Option<&str>,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 pub(crate) fn load_config() -> Result<Config, String> {

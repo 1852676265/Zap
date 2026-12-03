@@ -181,6 +181,8 @@ import { dropEditorTabSnapshot, mainEditorStateKey } from '../lib/editorTabState
 import { dispatchOrQueueTerminalCommand, getSavedTerminalCount } from '../lib/terminalStorage';
 import { ensurePreviewOpenQueue, getSavedPreviewCount } from '../lib/previewStorage';
 import { RightInspector, isRightPanelTab, type RightPanelTab } from './RightInspectorPanel';
+import { fetchGitWorkingDiff, type GitStatusItem } from '../api';
+import { lookupMarkdownGitFile } from '../lib/markdownGitFile';
 import { useSettings } from '../settings';
 import type { MsgKey } from '../i18n';
 import {
@@ -251,7 +253,7 @@ import {
   type LiveTodoDocument,
   type TodoItem,
 } from '../lib/todos';
-import { displayPath, isUserHomeDir, pathBasename } from '../lib/displayPath';
+import { displayPath, isUserHomeDir, pathBasename, getRelativePathToProject } from '../lib/displayPath';
 import { toolTouchesWorktree } from '../lib/gitRefresh';
 import {
   getSessionCache,
@@ -320,19 +322,20 @@ import {
   mergeAuthoritativeTail,
   findCausalGap,
   isTerminalNoticeAlreadyExplained,
-  noticeAlreadyPresentInMessages,
   filterUnpersistedLocalNotices,
+  mergeUnpersistedLocalNotices,
   type ChatRecoveryEvent,
   type ChatRecoveryState,
 } from '../lib/chatTerminal';
 import {
+  collectTurnAssistantEnds,
   formatTurnElapsed,
   isSteerUserMessage,
+  resolveDoneTurnElapsedMs,
   resumeTurnClockEpoch,
   rootTurnUserTs,
   stampLastAssistantElapsed,
   turnDurationMs,
-  turnTotalElapsedMs,
 } from '../lib/turnTimer';
 import { resolveLiveElapsedAnchor, standaloneStatusMode } from '../lib/compactionPhase';
 import {
@@ -540,7 +543,7 @@ export function Chat({
   onLiveReview,
   onBindReviewDismiss,
 }: ChatProps) {
-  const { t, escUndoEnabled } = useSettings();
+  const { t, escUndoEnabled, chatModifiedFileAction } = useSettings();
   const activeInspector = useActiveInspector();
   // Read by window-level keydown handlers that intentionally keep a stable
   // listener instead of re-subscribing on every settings change.
@@ -584,10 +587,16 @@ export function Chat({
           ...Array.from(document.querySelectorAll('.input-thumbs, .inline-bubble-editor-attachments')),
         ]
       : [];
-    const extraSrcs = pendingAttachRef.current
+    // Include attachments from the message store as well as the rendered DOM:
+    // a virtualized/collapsed history may not keep every <img> mounted, which
+    // used to leave the lightbox with a one-image gallery and no next/prev.
+    const historySrcs = messagesRef.current.flatMap((message) =>
+      (message.images ?? []).map((image) => imageDataUrl(image)),
+    );
+    const pendingSrcs = pendingAttachRef.current
       .filter((item): item is PendingImage => item.kind === 'image' && !!item.image?.data)
       .map((item) => imageDataUrl(item.image));
-    return collectImageSrcs(roots, currentSrc, extraSrcs);
+    return collectImageSrcs(roots, currentSrc, [...historySrcs, ...pendingSrcs]);
   }, []);
 
   // 全局图片大图预览监听：捕获来自 Markdown/助理回复/附件中的任意图片点击
@@ -3306,18 +3315,15 @@ export function Chat({
       return undefined;
     })();
 
-    // 保全本地尚未在磁盘落盘的系统命令通知（如压缩完成提示通知），按 id/eventId/归一化文本兜底去重
+    // 保全本地尚未在磁盘落盘的系统命令通知（如 /compact 本地回退或尚在当前窗口的实时通知）：
+    // 按锚点归位，历史窗口外的旧通知绝不追加到对话结尾。
     const unpersistedLocalNotices = filterUnpersistedLocalNotices(canvas, diskTail);
 
     let clean = merged;
     if (unpersistedLocalUser && !clean.some((m) => m.id === unpersistedLocalUser.id)) {
       clean = [...clean, unpersistedLocalUser];
     }
-    for (const note of unpersistedLocalNotices) {
-      if (!noticeAlreadyPresentInMessages(clean, note)) {
-        clean = [...clean, note];
-      }
-    }
+    clean = mergeUnpersistedLocalNotices(clean, unpersistedLocalNotices);
     messageCacheRef.current.set(sid, clean);
     noteCacheRevision(sid, meta.revision);
     // The disk/catch-up outline may predate the current turn's pending steer.
@@ -4382,7 +4388,7 @@ export function Chat({
       if (prevId && provider) {
         providerCacheRef.current.set(prevId, provider);
       }
-      if (prevId) {
+      if (prevId && !globalModeRef.current) {
         modeCacheRef.current.set(prevId, modeState.confirmedMode);
       }
       if (pendingSteersRef.current.length > 0 && prevId) {
@@ -4510,8 +4516,10 @@ export function Chat({
       // 全局开关开启时，所有会话共用同一个模式：不把临时全局值写进会话级缓存，
       // 避免关闭全局后误把全局值当成该会话自己的记忆模式。
       if (globalModeRef.current) {
-        nativeModeRef.current = modeState.confirmedMode;
-        setModeState(initModeState(modeState.confirmedMode));
+        // Use the live ref: this effect can resolve after the async global-mode
+        // fetch, while its captured modeState closure still says 'build'.
+        const globalMode = nativeModeRef.current;
+        setModeState(initModeState(globalMode));
       } else {
         restoreModeForSession(
           sessionId,
@@ -4804,8 +4812,8 @@ export function Chat({
         (activeSession?.id === sessionId ? (activeSession.approval_mode as ApprovalMode) : null);
       if (globalModeRef.current) {
         // 全局开关开启：所有会话共用同一模式，忽略会话级残留。
-        nativeModeRef.current = modeState.confirmedMode;
-        setModeState(initModeState(modeState.confirmedMode));
+        // 读 live ref，不能读 effect 捕获的旧 modeState。
+        setModeState(initModeState(nativeModeRef.current));
       } else if (cachedMode) {
         nativeModeRef.current = cachedMode;
         setModeState(initModeState(cachedMode));
@@ -5321,8 +5329,8 @@ export function Chat({
           const sessionMode = sessionResult.value.approval_mode;
           if (!modeState.pendingMode && globalModeRef.current) {
             // 全局开关开启：不读会话级记录，统一沿用当前全局模式。
-            nativeModeRef.current = modeState.confirmedMode;
-            setModeState(initModeState(modeState.confirmedMode));
+            // nativeModeRef is updated synchronously by the global-mode fetch.
+            setModeState(initModeState(nativeModeRef.current));
           } else if (!modeState.pendingMode) {
             const targetMode = sessionMode
               ? sessionMode
@@ -5346,7 +5354,11 @@ export function Chat({
           loadedForRef.current = isEmptyNew ? loadId : null;
           if (isEmptyNew) {
             protocolSessionRef.current = false;
-            if (!globalModeRef.current) {
+            if (globalModeRef.current) {
+              // New empty sessions must inherit the live global mode immediately,
+              // not the 'build' initial state captured before the fetch landed.
+              setModeState(initModeState(nativeModeRef.current));
+            } else {
               getApprovalMode(loadId)
                 .then((current) => {
                   if (activeIdRef.current === loadId && !globalModeRef.current) {
@@ -5601,6 +5613,7 @@ export function Chat({
     getApprovalModeState(initialSid || undefined)
       .then((current) => {
         if (cancelled) return;
+        globalModeRef.current = current.global;
         setGlobalModeEnabled(current.global);
         if (protocolSessionRef.current) return;
         if (current.global) {
@@ -5660,6 +5673,7 @@ export function Chat({
     const handleGlobalModeSwitch = (e: Event) => {
       const detail = (e as CustomEvent<{ enabled: boolean; mode: ApprovalMode }>).detail;
       if (!detail) return;
+      globalModeRef.current = !!detail.enabled;
       setGlobalModeEnabled(!!detail.enabled);
       if (detail.enabled) {
         if (detail.mode) applyIncomingMode(detail.mode);
@@ -5686,6 +5700,7 @@ export function Chat({
         bc.onmessage = (ev) => {
           if (ev.data?.type === 'mode' && ev.data.mode) {
             if (typeof ev.data.global === 'boolean') {
+              globalModeRef.current = ev.data.global;
               setGlobalModeEnabled(ev.data.global);
             }
             persistRemoteMode(ev.data.session_id, ev.data.mode);
@@ -5737,6 +5752,7 @@ export function Chat({
         getApprovalModeState(activeIdRef.current ?? undefined)
           .then((current) => {
             if (cancelled) return;
+            globalModeRef.current = current.global;
             setGlobalModeEnabled(current.global);
             applyIncomingMode(current.mode);
           })
@@ -6760,6 +6776,17 @@ export function Chat({
     window.addEventListener('jeikcode:toggle_right_panel', handleToggleRightPanel);
     return () => window.removeEventListener('jeikcode:toggle_right_panel', handleToggleRightPanel);
   }, []);
+  const rightPanelCollapsedRef = useRef(rightPanelCollapsed);
+  rightPanelCollapsedRef.current = rightPanelCollapsed;
+  // 欢迎页语义只看会话是否为空，不受当前主标签影响；landing 的显示条件另行计算。
+  const isWelcomeSessionRef = useRef(true);
+  const chatModifiedFileActionRef = useRef(chatModifiedFileAction);
+  chatModifiedFileActionRef.current = chatModifiedFileAction;
+  const chatOpenCwdRef = useRef('');
+  chatOpenCwdRef.current = effectiveWorkingDir || cwd || '';
+  const chatOpenSeqRef = useRef(0);
+  const workingDiffRequests = useRef(new Map<string, object>());
+  const handleOpenWorkingDiffRef = useRef<(file: GitStatusItem, staged: boolean, repoRoot?: string) => void>(() => {});
 
   // 桌面缩到手机宽度时，面板从双列退化为底部弹层：必须先收起，
   // 否则弹层会直接盖住整个对话。手机用户主动点开面板不受影响。
@@ -6786,6 +6813,104 @@ export function Chat({
     };
     window.addEventListener('jeikcode:switch_right_tab', handleSwitchRightTab as EventListener);
     return () => window.removeEventListener('jeikcode:switch_right_tab', handleSwitchRightTab as EventListener);
+  }, []);
+
+  // 资源管理器打开路由：
+  // - 欢迎页、或桌面端右侧真正折叠时 -> 主编辑器；
+  // - 会话中右侧展开 -> 右侧预览；
+  // - 移动端顶部常驻面板始终可见，不参与折叠判断。
+  useEffect(() => {
+    const handleExplorerOpen = (event: Event) => {
+      const detail = (event as CustomEvent).detail || {};
+      const filePath = detail.filePath;
+      if (!filePath) return;
+      const mobileDocked =
+        typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches;
+      const useMain = isWelcomeSessionRef.current || (!mobileDocked && rightPanelCollapsedRef.current);
+      if (useMain) {
+        window.dispatchEvent(
+          new CustomEvent('jeikcode:open_file', {
+            detail: { path: filePath, startLine: detail.line, endLine: detail.endLine },
+          }),
+        );
+        return;
+      }
+      window.dispatchEvent(
+        new CustomEvent('jeikcode:preview:open_file', {
+          detail: {
+            filePath,
+            fileName: detail.fileName,
+            startLine: detail.line,
+            endLine: detail.endLine,
+          },
+        }),
+      );
+      window.dispatchEvent(new CustomEvent('jeikcode:switch_right_tab', { detail: 'preview' }));
+    };
+    window.addEventListener('jeikcode:explorer_open_file', handleExplorerOpen);
+    return () => window.removeEventListener('jeikcode:explorer_open_file', handleExplorerOpen);
+  }, []);
+
+  // 聊天文件链接路由：默认预览遵循智能位置；模型回答中的已修改文件默认动作由系统设置决定。
+  // 选择「查看 diff」时，右侧可见则在右侧 diff 打开，否则才落到主舞台 working diff。
+  useEffect(() => {
+    const handleChatOpen = async (event: Event) => {
+      const detail = (event as CustomEvent).detail || {};
+      const filePath = detail.filePath;
+      if (!filePath) return;
+      const fileName = detail.fileName;
+      const startLine = detail.startLine ?? detail.line;
+      const endLine = detail.endLine;
+      const requestId = ++chatOpenSeqRef.current;
+      const mobileDocked =
+        typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches;
+      const useMain = isWelcomeSessionRef.current || (!mobileDocked && rightPanelCollapsedRef.current);
+      const openPreview = () => {
+        if (requestId !== chatOpenSeqRef.current) return;
+        if (useMain) {
+          window.dispatchEvent(
+            new CustomEvent('jeikcode:open_file', {
+              detail: { path: filePath, startLine, endLine },
+            }),
+          );
+          return;
+        }
+        window.dispatchEvent(
+          new CustomEvent('jeikcode:preview:open_file', {
+            detail: { filePath, fileName, startLine, endLine },
+          }),
+        );
+        window.dispatchEvent(new CustomEvent('jeikcode:switch_right_tab', { detail: 'preview' }));
+      };
+
+      if (chatModifiedFileActionRef.current !== 'diff') {
+        openPreview();
+        return;
+      }
+
+      try {
+        const changed = await lookupMarkdownGitFile(filePath, chatOpenCwdRef.current);
+        if (requestId !== chatOpenSeqRef.current) return;
+        if (!changed) {
+          openPreview();
+          return;
+        }
+        if (useMain) {
+          handleOpenWorkingDiffRef.current(changed.file, changed.staged, changed.repoRoot);
+          return;
+        }
+        window.dispatchEvent(
+          new CustomEvent('jeikcode:preview:open_file', {
+            detail: { filePath, fileName, startLine, endLine, viewMode: 'diff', changed },
+          }),
+        );
+        window.dispatchEvent(new CustomEvent('jeikcode:switch_right_tab', { detail: 'preview' }));
+      } catch {
+        openPreview();
+      }
+    };
+    window.addEventListener('jeikcode:chat_open_file', handleChatOpen);
+    return () => window.removeEventListener('jeikcode:chat_open_file', handleChatOpen);
   }, []);
 
   const [rightPanelWidth, setRightPanelWidthState] = useState<number>(() => {
@@ -7077,7 +7202,53 @@ export function Chat({
     stageRef.current?.style.setProperty('--right-panel-width', `${rightPanelWidth}px`);
   }, [rightPanelWidth, messages.length === 0, activeMainTabId !== 'chat', historyHint, restoring, loading]);
 
+  const handleOpenWorkingDiff = async (file: GitStatusItem, staged: boolean, repoRoot?: string) => {
+    const projectRoot = effectiveWorkingDir || cwd || '';
+    const fullRelativePath = getRelativePathToProject(file.path, repoRoot, projectRoot);
+    const tabId = `working:${staged ? 'staged' : 'unstaged'}:${fullRelativePath}`;
+    const targetCwd = repoRoot || cwd;
+    const request = {};
+    workingDiffRequests.current.set(tabId, request);
+
+    const fileName = file.path.split('/').pop() || file.path;
+    const newTab: OpenDiffTab = {
+      id: tabId,
+      commitHash: staged ? 'STAGED' : 'WORKING',
+      commitShortHash: staged ? 'Staged' : 'Working Tree',
+      commitMessage: staged ? t('git.stagedChanges') : t('git.workingTree'),
+      filePath: fullRelativePath,
+      fileName,
+      fileStatus: file.status === '?' ? 'U' : file.status,
+      diffText: '',
+      loading: true,
+    };
+
+    setDiffTabs((prev: OpenDiffTab[]) =>
+      prev.some((tab) => tab.id === tabId)
+        ? prev.map((tab) => (tab.id === tabId ? newTab : tab))
+        : [...prev, newTab],
+    );
+    setActiveMainTabId(tabId);
+
+    try {
+      const res = await fetchGitWorkingDiff(file.path, staged, targetCwd);
+      if (workingDiffRequests.current.get(tabId) !== request) return;
+      setDiffTabs((prev: OpenDiffTab[]) =>
+        prev.map((t: OpenDiffTab) => (t.id === tabId ? { ...t, diffText: res.diff, loading: false } : t))
+      );
+    } catch (err: any) {
+      if (workingDiffRequests.current.get(tabId) !== request) return;
+      setDiffTabs((prev: OpenDiffTab[]) =>
+        prev.map((t: OpenDiffTab) =>
+          t.id === tabId ? { ...t, diffText: `Error: ${err?.message || 'Failed to load diff'}`, loading: false } : t
+        )
+      );
+    }
+  };
+  handleOpenWorkingDiffRef.current = handleOpenWorkingDiff;
+
   const handleCloseDiffTab = (tabId: string) => {
+    workingDiffRequests.current.delete(tabId);
     const closing = diffTabs.find((t: OpenDiffTab) => t.id === tabId);
     if (closing?.type === 'editor' && closing.filePath) {
       dropEditorTabSnapshot(mainEditorStateKey(closing.filePath));
@@ -8537,6 +8708,7 @@ export function Chat({
   function toggleGlobalMode(enabled: boolean) {
     const previous = globalModeRef.current;
     if (previous === enabled) return;
+    globalModeRef.current = enabled;
     setGlobalModeEnabled(enabled);
     const targetSid = sessionId ?? null;
     const requested = modeState.confirmedMode;
@@ -8549,6 +8721,7 @@ export function Chat({
         if (targetSid) applyOwnSessionMode(targetSid);
       })
       .catch(() => {
+        globalModeRef.current = previous;
         setGlobalModeEnabled(previous);
         showToast(t('cmd.mode.failed'), 'error');
       });
@@ -13878,7 +14051,10 @@ export function Chat({
     localTurnSessionsRef.current.has(activeIdRef.current) ||
     backgroundRunningSessionsRef.current.has(activeIdRef.current)
   ) : false);
-  const landing = messages.length === 0 && !isExecuting && !historyHint && !restoring && !loading && activeMainTabId === 'chat';
+  const isWelcomeSession =
+    messages.length === 0 && !isExecuting && !historyHint && !restoring && !loading;
+  isWelcomeSessionRef.current = isWelcomeSession;
+  const landing = isWelcomeSession && activeMainTabId === 'chat';
 
   // 上报落地态给 App（决定是否显示会话标题头）。
   useEffect(() => {
@@ -14644,11 +14820,10 @@ export function Chat({
   });
 
   // 按轮次一次性缓存复制正文、思考聚合映射与最后助手位置索引（O(N) 一次扫描）
-  const { turnLastTexts, turnAllTexts, turnReasoningMap, lastInTurnSet } = useMemo(() => {
+  const { turnLastTexts, turnAllTexts, turnReasoningMap, lastInTurnSet, lastNonSystemIdx } = useMemo(() => {
     const lastTexts = new Map<number, string>();
     const allTexts = new Map<number, string>();
     const reasoningMap = new Map<number, string>();
-    const lastInTurn = new Set<number>();
 
     let start = -1;
     let textParts: string[] = [];
@@ -14716,19 +14891,15 @@ export function Chat({
       }
     }
 
-    let seenNonSystemAfter: string | undefined = undefined;
-    for (let k = messages.length - 1; k >= 0; k--) {
-      if (messages[k].role === 'assistant') {
-        if (seenNonSystemAfter === undefined || seenNonSystemAfter === 'user') {
-          lastInTurn.add(k);
-        }
-      }
-      if (messages[k].role !== 'system') {
-        seenNonSystemAfter = messages[k].role;
-      }
-    }
+    const { lastInTurnSet: lastInTurn, lastNonSystemIdx } = collectTurnAssistantEnds(messages);
 
-    return { turnLastTexts: lastTexts, turnAllTexts: allTexts, turnReasoningMap: reasoningMap, lastInTurnSet: lastInTurn };
+    return {
+      turnLastTexts: lastTexts,
+      turnAllTexts: allTexts,
+      turnReasoningMap: reasoningMap,
+      lastInTurnSet: lastInTurn,
+      lastNonSystemIdx,
+    };
   }, [messages]);
 
   return (
@@ -14932,9 +15103,14 @@ export function Chat({
                     userTs,
                   })
                 : undefined;
-            const doneTotal = isLastInTurn && !busy
-              ? turnTotalElapsedMs(userTs, msg.ts, msg.elapsedMs)
-              : undefined;
+            const doneTotal = resolveDoneTurnElapsedMs({
+              isLastInTurn,
+              isTailNonSystem: origIdx === lastNonSystemIdx,
+              busy,
+              userTs,
+              endTs: msg.ts,
+              elapsedMs: msg.elapsedMs,
+            });
 
             return (
               <AssistantMessageView

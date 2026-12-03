@@ -346,6 +346,7 @@ export async function pingServer(
     // host 模式逻辑 (原有逻辑完全保持)
     const targetUrl = baseUrl ? `${baseUrl}/health` : '/health';
     const headers: Record<string, string> = {
+      'X-Zap-Client': 'webui-ping',
       'X-JeikCode-Client': 'webui-ping',
     };
     if (token.trim()) {

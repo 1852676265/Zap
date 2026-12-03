@@ -167,9 +167,11 @@ function currentWebuiToken(): string {
 }
 
 function authHeaders(): Record<string, string> {
-  // X-JeikCode-Client lets the daemon tag telemetry as webui-originated
-  // (resolve_client_mode → SessionMode::Webui); sent regardless of token.
-  const h: Record<string, string> = { 'X-JeikCode-Client': 'webui' };
+  // 同时携带 X-Zap-Client 与 X-JeikCode-Client，确保 daemon 始终识别为 SessionMode::Webui（交互式提示框/审批）
+  const h: Record<string, string> = {
+    'X-Zap-Client': 'webui',
+    'X-JeikCode-Client': 'webui',
+  };
   const token = currentWebuiToken();
   if (token) h.Authorization = 'Bearer ' + token;
   return h;
@@ -287,6 +289,7 @@ function isPublicRequest(input: RequestInfo | URL): boolean {
  */
 function buildHeaders(init: RequestInit, bearer?: string | null): Headers {
   const headers = new Headers(init.headers);
+  if (!headers.has('X-Zap-Client')) headers.set('X-Zap-Client', 'webui');
   if (!headers.has('X-JeikCode-Client')) headers.set('X-JeikCode-Client', 'webui');
   if (bearer === undefined) {
     if (!headers.has('Authorization')) {
@@ -370,6 +373,7 @@ export async function applyWebuiToken(raw: string): Promise<void> {
   const resp = await fetch('/config', {
     credentials: 'include',
     headers: {
+      'X-Zap-Client': 'webui',
       'X-JeikCode-Client': 'webui',
       Authorization: 'Bearer ' + token,
     },
@@ -420,7 +424,6 @@ function parseTokenInput(raw: string): string {
 }
 
 const DEFAULT_API_TIMEOUT_MS = 15_000;
-const LEGACY_API_TIMEOUT_MS = 25_000;
 const inFlightGets = new Map<string, Promise<Response>>();
 const projectSessionsEtagCache = new Map<
   string,
@@ -472,21 +475,24 @@ function requestPathname(input: RequestInfo | URL): string {
   }
 }
 
-function resolveAutoTimeoutMs(input: RequestInfo | URL): number {
+/**
+ * 解析各接口的自动超时时长（毫秒）。返回 `0` 表示不启用前端自动超时中止。
+ * `/fs/pick_dir` 会阻塞等待用户在系统原生目录对话框中完成选择，绝不能按普通 RPC 15 秒超时掐断，
+ * 否则原生弹窗尚未关闭时前端就会误判失败并叠弹出网页版目录浏览器。
+ */
+export function resolveAutoTimeoutMs(input: RequestInfo | URL): number {
   const path = requestPathname(input);
   if (
     path === '/events' ||
     path === '/chat' ||
     path === '/chat/watch' ||
     path === '/files/upload' ||
+    path === '/fs/pick_dir' ||
     path === '/api/update/execute' ||
     path === '/api/remote-access' ||
     path.startsWith('/api/git/')
   ) {
     return 0;
-  }
-  if (path === '/api/system/legacy-status' || path === '/api/system/migrate-legacy') {
-    return LEGACY_API_TIMEOUT_MS;
   }
   return DEFAULT_API_TIMEOUT_MS;
 }
@@ -2212,48 +2218,15 @@ export async function postRemoteAccess(
   return resp.json();
 }
 
-export interface ZombieProcessInfo {
-  pid: number;
-  name: string;
-  path?: string | null;
-  reason: string;
-}
-
-export interface LegacyStatusResponse {
-  has_legacy_files: boolean;
-  legacy_files: string[];
-  has_dirty_path: boolean;
-  zombie_count: number;
-  zombies: ZombieProcessInfo[];
-  needs_migration: boolean;
-}
-
-export async function getLegacyStatus(): Promise<LegacyStatusResponse> {
-  const resp = await apiFetch('/api/system/legacy-status', { headers: authHeaders() });
-  if (!resp.ok) throw new Error(`failed to get legacy status: ${resp.status}`);
-  return resp.json();
-}
-
-export async function postMigrateLegacy(killZombies: boolean): Promise<{
-  success: boolean;
-  cleaned_files_count: number;
-  killed_zombies_count: number;
-}> {
-  const resp = await apiFetch('/api/system/migrate-legacy', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ kill_zombies: killZombies }),
-  });
-  if (!resp.ok) throw new Error(`failed to migrate legacy: ${resp.status}`);
-  return resp.json();
-}
-
 export interface DesktopSettings {
   close_action: 'ask' | 'tray' | 'quit';
   agent_mode_policy?: 'memory' | 'global';
   agent_global_mode?: ApprovalMode;
   runtime_model_switch?: boolean;
   autostart?: boolean;
+  hide_taskbar_icon?: boolean;
+  /** Host platform exposes a taskbar that can be hidden (Windows/Linux). */
+  hide_taskbar_icon_supported?: boolean;
   toggle_shortcut?: string;
 }
 
@@ -2268,6 +2241,8 @@ export async function getDesktopSettings(): Promise<DesktopSettings> {
       agent_global_mode: 'build',
       runtime_model_switch: false,
       autostart: false,
+      hide_taskbar_icon: false,
+      hide_taskbar_icon_supported: true,
       toggle_shortcut: 'Ctrl+Alt+J',
     };
   }
@@ -2817,6 +2792,36 @@ export async function pickNativeDirectory(): Promise<{ path: string | null; canc
   return r.json();
 }
 
+/**
+ * 统一的目录选择入口：本机回环呼起系统原生文件夹对话框，远端访问或原生接口报错时回退到网页端目录浏览器。
+ * 通过 `inFlightRef` 防止用户重复点击导致原生弹窗叠开。
+ */
+export async function pickDirectoryWithFallback(opts: {
+  isLoopback: boolean;
+  inFlightRef: { current: boolean };
+  onPicked: (path: string) => void | Promise<void>;
+  onFallback: () => void;
+  pickNative?: () => Promise<{ path: string | null; canceled: boolean }>;
+}): Promise<void> {
+  if (!opts.isLoopback) {
+    opts.onFallback();
+    return;
+  }
+  if (opts.inFlightRef.current) return;
+  opts.inFlightRef.current = true;
+  try {
+    const res = await (opts.pickNative ?? pickNativeDirectory)();
+    if (!res.canceled && res.path) {
+      await opts.onPicked(res.path);
+    }
+  } catch (err) {
+    console.warn('Native folder pick failed:', err);
+    opts.onFallback();
+  } finally {
+    opts.inFlightRef.current = false;
+  }
+}
+
 export type UploadProgress = {
   current: number;
   total: number;
@@ -2995,7 +3000,9 @@ export async function getSession(
   // Cold-start clock alignment: the header is present on 200 and 304 alike and
   // keeps the body/ETag stable while still letting persisted tool anchors paint
   // the same live elapsed time on a skewed client clock.
-  observeServerTime(Number(resp.headers.get('x-jeikcode-server-time')) || undefined);
+  observeServerTime(
+    Number(resp.headers.get('x-zap-server-time') ?? resp.headers.get('x-jeikcode-server-time')) || undefined,
+  );
   // Conditional hit: reuse the exact previous body without re-parsing or
   // transferring it. The cache is tiny and keyed by the full window query.
   if (resp.status === 304 && cached) {

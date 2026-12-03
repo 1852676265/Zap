@@ -20,7 +20,7 @@ use crate::stream::{StreamEvent, TokenUsage};
 use crate::tool::{MountedTools, ProgressSink, ToolCall, ToolContext, ToolResult};
 use futures::StreamExt;
 use serde_json::{Map, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -1277,6 +1277,7 @@ impl Agent {
             clock: self.clock,
             keep_interrupted_context: self.keep_interrupted_context,
             round_cap_checkpoint: self.round_cap_checkpoint,
+            anchor_stale: AtomicBool::new(false),
         };
         let task = tokio::spawn(running.session_loop(cmd_rx));
         AgentHandle {
@@ -1398,6 +1399,10 @@ struct RunningAgent {
     keep_interrupted_context: bool,
     /// See `AgentBuilder::round_cap_checkpoint`.
     round_cap_checkpoint: bool,
+    /// 提交一次压缩后，幸存助手消息上的 `meta.tokens.prompt` 仅是按字节比例缩放的
+    /// 估算值，不再代表当前前缀的真实上游计数；在收到下一次真实助手回复前保持置位，
+    /// 避免在边界压缩或 `midturn_auto` 刚提交后立即依据旧基线重复触发压缩。
+    anchor_stale: AtomicBool,
 }
 
 impl RunningAgent {
@@ -1429,8 +1434,65 @@ impl RunningAgent {
     /// otherwise overflow the new small window instead of compacting to fit first).
     /// `None` if no threshold (default → never), no assistant turn yet, or below the
     /// threshold. Pure read — never mutates the conversation.
+    /// 按发包口径估算当前请求的 prompt token 数，用于中回合水位与预发送紧急压缩判断：
+    /// 1. 遵循 `provider.excludes_reasoning_history()`，避免把不回传的历史思考算进上下文压力；
+    /// 2. 当存在同窗口且有效的上游 `last_context_tokens()` 时，以 `上游实测基线 + 尾部新增消息` 为锚点
+    ///    （并用无思考的字节估算兜底），避免中文 1:1 保守估算虚高导致误触发；
+    /// 3. 无上游实测基线或刚切换不同窗口模型时，退回带发包策略过滤的保守估算。
+    fn estimate_wire_prompt_tokens(
+        &self,
+        convo: &Conversation,
+        messages: &[Message],
+        tool_defs_est: u64,
+        window: u32,
+    ) -> u32 {
+        let include_reasoning = !self.provider.excludes_reasoning_history();
+        let full_bytes = messages
+            .iter()
+            .map(|m| m.estimate_tokens_for_wire(include_reasoning) as u64)
+            .sum::<u64>()
+            .saturating_add(tool_defs_est);
+        let anchored = if !self.anchor_stale.load(Ordering::Relaxed) {
+            convo
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == crate::message::Role::Assistant)
+                .and_then(|m| m.meta.as_ref())
+                .and_then(|meta| {
+                    let base = if meta.tokens.prompt > 0 {
+                        meta.tokens.prompt.saturating_add(meta.tokens.completion)
+                    } else {
+                        meta.used_tokens
+                    };
+                    if base == 0 || (window > 0 && meta.ctx_window > 0 && meta.ctx_window != window)
+                    {
+                        return None;
+                    }
+                    let tail: u64 = messages
+                        .iter()
+                        .rev()
+                        .take_while(|m| m.role != crate::message::Role::Assistant)
+                        .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning) as u64)
+                        .sum();
+                    Some((base as u64).saturating_add(tail).max(full_bytes))
+                })
+        } else {
+            None
+        };
+        let est = anchored.unwrap_or_else(|| {
+            messages
+                .iter()
+                .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning) as u64)
+                .sum::<u64>()
+                .saturating_add(tool_defs_est)
+        });
+        est.min(u32::MAX as u64) as u32
+    }
+
     fn should_compact(&self, convo: &Conversation) -> Option<CompactTrigger> {
         let thresh = self.compact_threshold?;
+        let include_reasoning = !self.provider.excludes_reasoning_history();
         // Measure the context the NEXT request will carry: the provider's prompt
         // PLUS that response's completion (the assistant output is now part of the
         // history). `meta.used_tokens` alone is the prompt side, so a 20K response
@@ -1451,7 +1513,7 @@ impl RunningAgent {
                     convo
                         .messages
                         .iter()
-                        .map(|m| m.estimate_tokens_conservative())
+                        .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
                         .sum()
                 };
                 (meta.ctx_window, used)
@@ -1473,52 +1535,95 @@ impl RunningAgent {
     /// At most one attempt is made per POLICY STAGE (cheap rewrite vs slow summary)
     /// per accepted turn. This prevents no-op thrashing without letting an early
     /// threshold rewrite suppress a later high-pressure summary.
-    async fn compact_before_internal_continuation(
+    /// 统一解析压缩视图的 `(ctx_window, used_tokens, utilization)`。
+    /// 若 `Auto` 触发器带有更高的实时估算水位，同步抬升 `utilization` 与 `used_tokens`，
+    /// 保证 `will_summarize` 与 `run_compaction` 内部策略看到完全一致的压力口径；
+    /// 同时以发包口径的无思考字节估算作为下界，防止陈旧极小 `meta.used_tokens` 低估真实体积。
+    fn resolve_compaction_pressure(
         &self,
-        convo: &mut Conversation,
-        attempted_stages: &mut [bool; 2],
-        ctx: Option<&TurnCtx>,
-    ) {
-        let Some(trigger) = self.should_compact(convo) else {
-            return;
-        };
-        let floor = convo.sacred_floor();
-        let (recorded_window, used_tokens) = convo
+        convo: &Conversation,
+        trigger: &CompactTrigger,
+    ) -> (u32, u32, f32) {
+        let include_reasoning = !self.provider.excludes_reasoning_history();
+        let wire_floor: u32 = convo
+            .messages
+            .iter()
+            .map(|m| m.estimate_tokens_for_wire(include_reasoning))
+            .sum();
+        let (recorded_window, raw_used_tokens) = convo
             .messages
             .iter()
             .rev()
-            .find(|message| message.role == crate::message::Role::Assistant)
-            .and_then(|message| message.meta.as_ref())
+            .find(|m| m.role == crate::message::Role::Assistant)
+            .and_then(|m| m.meta.as_ref())
             .map(|meta| (meta.ctx_window, meta.used_tokens))
             .unwrap_or((0, 0));
+        let mut used_tokens = raw_used_tokens.max(wire_floor);
         let live_window = self.provider.context_window();
         let window = if live_window > 0 {
             live_window
         } else {
             recorded_window
         };
-        // Pressure math runs against the WATERMARK budget (window − the fixed watermark), NOT
-        // the raw window and NOT the declared output budget — so the strategy's keep-budget /
-        // drain marks / auto escalation use the exact denominator the trigger used.
         let ctx_window = input_watermark_budget(window);
-        let utilization = if ctx_window > 0 {
+        let mut utilization = if ctx_window > 0 {
             used_tokens as f32 / ctx_window as f32
         } else {
             0.0
         };
-        let stage = usize::from(self.compaction.will_summarize(&CompactionView {
+        if let CompactTrigger::Auto {
+            utilization: trigger_util,
+        } = trigger
+        {
+            if trigger_util.is_finite() && *trigger_util > utilization {
+                utilization = *trigger_util;
+                if ctx_window > 0 {
+                    used_tokens = ((*trigger_util as f64) * (ctx_window as f64))
+                        .round()
+                        .clamp(0.0, u32::MAX as f64) as u32;
+                }
+            }
+        }
+        (ctx_window, used_tokens, utilization)
+    }
+
+    /// 返回当前触发对应的策略阶段索引：0 = 非摘要阶段（如轻量存根），1 = 摘要阶段。
+    fn compaction_trigger_stage(&self, convo: &Conversation, trigger: &CompactTrigger) -> usize {
+        let floor = convo.sacred_floor();
+        let (ctx_window, used_tokens, utilization) =
+            self.resolve_compaction_pressure(convo, trigger);
+        usize::from(self.compaction.will_summarize(&CompactionView {
             messages: &convo.messages,
             trigger: trigger.clone(),
             ctx_window,
             used_tokens,
             utilization,
             sacred_floor: floor,
-        }));
+        }))
+    }
+
+    async fn compact_before_internal_continuation(
+        &self,
+        convo: &mut Conversation,
+        attempted_stages: &mut [bool; 2],
+        midturn_auto_attempted: &mut bool,
+        ctx: Option<&TurnCtx>,
+    ) {
+        let Some(trigger) = self.should_compact(convo) else {
+            return;
+        };
+        let stage = self.compaction_trigger_stage(convo, &trigger);
         if attempted_stages[stage] {
             return;
         }
         attempted_stages[stage] = true;
-        let _ = self.run_compaction(convo, trigger, ctx).await;
+        let report = self.run_compaction(convo, trigger, ctx).await;
+        // 内部续跑的 stage 1 本质上与回合内 mid-turn Auto 同一摘要阶段；
+        // 若该次尝试未实际移除历史（noop 或仅改写），同步锁存 midturn_auto，
+        // 避免下一轮请求前紧接着重复触发一次无意义的摘要规划。
+        if stage == 1 && !midturn_auto_should_rearm(report) {
+            *midturn_auto_attempted = true;
+        }
     }
 
     /// Run one compaction: build a read-only `CompactionView` over the current
@@ -1544,46 +1649,8 @@ impl RunningAgent {
     ) -> Option<CompactReport> {
         let trigger_for_event = trigger.clone(); // `trigger` is moved into the view below
         let floor = convo.sacred_floor();
-        // Raw prompt tokens from the most recent assistant meta (default 0 if none yet).
-        let (recorded_window, used_tokens) = convo
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == crate::message::Role::Assistant)
-            .and_then(|m| m.meta.as_ref())
-            .map(|meta| (meta.ctx_window, meta.used_tokens))
-            .unwrap_or((0, 0));
-        // Size this compaction to the CURRENT model's WATERMARK budget (fall back to the
-        // recorded window only when the live window is unknown), and recompute pressure
-        // against it. A compaction running after a model switch must use the NEW window —
-        // otherwise the keep-budget / drain math would be sized to the previous model's
-        // window. The budget — not the raw window, and never the declared output budget —
-        // is what the strategy's pressure math is sized against.
-        let live_window = self.provider.context_window();
-        let window = if live_window > 0 {
-            live_window
-        } else {
-            recorded_window
-        };
-        let ctx_window = input_watermark_budget(window);
-        // Combine provider-reported usage with a conservative live message estimate so
-        // mid-turn tool bursts or post-compaction passes never under-report pressure
-        // from a stale `meta.used_tokens`.
-        let live_estimate: u32 = convo
-            .messages
-            .iter()
-            .map(|m| m.estimate_tokens_conservative())
-            .sum();
-        let effective_used = used_tokens.max(live_estimate);
-        let meta_utilization = if ctx_window > 0 {
-            effective_used as f32 / ctx_window as f32
-        } else {
-            0.0
-        };
-        let utilization = match &trigger {
-            CompactTrigger::Auto { utilization } => meta_utilization.max(*utilization),
-            _ => meta_utilization,
-        };
+        let (ctx_window, used_tokens, utilization) =
+            self.resolve_compaction_pressure(convo, &trigger);
         // The view borrows `&convo.messages`; confine that borrow to this block so
         // it is released before the &mut apply below.
         let plan = {
@@ -1591,7 +1658,7 @@ impl RunningAgent {
                 messages: &convo.messages,
                 trigger,
                 ctx_window,
-                used_tokens: effective_used,
+                used_tokens,
                 utilization,
                 sacred_floor: floor,
             };
@@ -1645,6 +1712,7 @@ impl RunningAgent {
         let report = convo.commit_prepared(prepared);
         let mut post_compact_notice = None;
         if report.committed {
+            self.anchor_stale.store(true, Ordering::Relaxed);
             let est_before = if used_tokens > 0 {
                 used_tokens as usize
             } else {
@@ -2003,9 +2071,13 @@ impl RunningAgent {
         // compaction opens a NEW epoch, then the fresh user message + turn run
         // append-only on the compacted history. NEVER fired inside run_turn's round
         // loop (that would reopen the within-turn cache break).
-        if let Some(trigger) = self.should_compact(convo) {
-            let _ = self.run_compaction(convo, trigger, None).await;
-        }
+        let boundary_summary_latched = if let Some(trigger) = self.should_compact(convo) {
+            let stage = self.compaction_trigger_stage(convo, &trigger);
+            let report = self.run_compaction(convo, trigger, None).await;
+            stage == 1 && !midturn_auto_should_rearm(report)
+        } else {
+            false
+        };
         // CANCEL = UNDO: remember the history length BEFORE this turn's user
         // message is pushed, so a cancelled turn can roll all the way back to here —
         // the prompt + any partial assistant/tool work leaves NO trace (the TUI
@@ -2066,6 +2138,7 @@ impl RunningAgent {
             rollback_len,
             steer.clone(),
             tool_loop_state.as_mut(),
+            boundary_summary_latched,
         ));
         let mut shutdown = false;
         loop {
@@ -2716,6 +2789,7 @@ impl RunningAgent {
         rollback_len: usize,
         steer: SteerBuf,
         mut tool_loop_state: Option<&mut ToolLoopState>,
+        boundary_summary_latched: bool,
     ) {
         self.hooks.turn_start(convo).await;
         self.rt.emit(AgentEvent::TurnStarted);
@@ -2746,7 +2820,7 @@ impl RunningAgent {
         // normal task-boundary auto-compaction check. Bound the equivalent in-turn
         // opportunity to one attempt per policy stage. A moderate-pressure stub
         // must not block the strategy's later high-pressure summary stage.
-        let mut internal_auto_compaction_attempted_stages = [false; 2];
+        let mut internal_auto_compaction_attempted_stages = [false, boundary_summary_latched];
         // OVERFLOW recovery counter for the CURRENT round: incremented each time a hard
         // context-overflow triggers a compact-and-retry; reset to 0 on a successful open.
         let mut overflow_attempt: u8 = 0;
@@ -2787,7 +2861,7 @@ impl RunningAgent {
         // agents check the context threshold before every model call; we do the
         // same, but at most ONCE per turn so a no-op pass cannot thrash. The
         // 100%-watermark emergency block below remains the hard backstop.
-        let mut midturn_auto_attempted = false;
+        let mut midturn_auto_attempted = boundary_summary_latched;
         // Prevents `AgentTruncatedEmptyOutput` from fast-failing before trying one
         // emergency compaction pass + retry in this turn.
         let mut truncated_empty_compacted = false;
@@ -2993,15 +3067,10 @@ impl RunningAgent {
             // turn (stub-only passes exist to protect the prefix cache). If it
             // cannot shrink (single huge input), the emergency block below still
             // owns the hard backstop.
-            if !midturn_auto_attempted {
+            if !midturn_auto_attempted && self.compaction.is_enabled() {
                 let window = self.provider.context_window();
-                let messages_tokens: u64 = messages
-                    .iter()
-                    .map(|m| m.estimate_tokens_conservative() as u64)
-                    .sum();
-                let estimated_prompt = messages_tokens
-                    .saturating_add(tool_defs_est)
-                    .min(u32::MAX as u64) as u32;
+                let estimated_prompt =
+                    self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, window);
                 if let Some(utilization) =
                     midturn_auto_utilization(window, self.compact_threshold, estimated_prompt)
                 {
@@ -3038,6 +3107,7 @@ impl RunningAgent {
                         // prefix (and bust the provider cache) on every round.
                         if !midturn_auto_should_rearm(report) {
                             midturn_auto_attempted = true;
+                            internal_auto_compaction_attempted_stages[1] = true;
                         }
                         messages = convo.model_history();
                         self.hooks.pre_request(&mut messages, &turn_ctx).await;
@@ -3056,19 +3126,10 @@ impl RunningAgent {
             // answers over-window with a content-free 200 never returns the overflow error
             // that would otherwise trigger the hard-overflow recovery below. Bounded by
             // MAX_OVERFLOW_ATTEMPTS; re-projects (clone + pre_request) after each pass and
-            // stops early when a pass drains nothing (single oversized input at the sacred
-            // floor — unrecoverable, so fall through to the advisory).
+            // allows escalation through tier 0 (stub) -> tier 1 (truncate) -> tier 2 (drain).
             {
                 let window = self.provider.context_window();
                 let limit = input_watermark_budget(window);
-                // CONSERVATIVE estimate (CJK chars count as full tokens): the
-                // byte/4 estimate undercounts Chinese ~2×, which used to let a
-                // CJK-heavy turn slide past the watermark without compacting.
-                let est = |msgs: &[Message]| -> u64 {
-                    msgs.iter()
-                        .map(|m| m.estimate_tokens_conservative() as u64)
-                        .sum()
-                };
                 // Only worth compacting if a COMPLETED exchange exists to drain. On the
                 // very first request an over-window prompt is a single oversized input that
                 // compaction can't shrink (it IS the active turn) — skip to the advisory.
@@ -3077,12 +3138,13 @@ impl RunningAgent {
                     .iter()
                     .any(|m| m.role == crate::message::Role::Assistant);
                 let mut attempts: u8 = 0;
-                while has_drainable
+                while self.compaction.is_enabled()
+                    && has_drainable
                     && window > 0
-                    && est(&messages).saturating_add(tool_defs_est) >= limit as u64
+                    && self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, window)
+                        >= limit
                     && attempts < MAX_OVERFLOW_ATTEMPTS
                 {
-                    let before = est(&convo.messages);
                     let report = self
                         .run_compaction(
                             convo,
@@ -3096,8 +3158,12 @@ impl RunningAgent {
                         provider_context_stale = true;
                     }
                     attempts += 1;
-                    if est(&convo.messages) >= before {
-                        break; // nothing drained (sacred floor / single huge input) — try intra-turn trim below
+                    if !report.is_some_and(|r| r.committed) {
+                        // tier 0/1 无收益时仍要升级到 tier 2（drain + 摘要），避免在 tier 1 提前 break 导致每轮死循环重折。
+                        if attempts > 2 {
+                            break;
+                        }
+                        continue;
                     }
                     messages = convo.model_history();
                     self.hooks.pre_request(&mut messages, &turn_ctx).await;
@@ -3109,11 +3175,14 @@ impl RunningAgent {
                 // Single-turn fallback: if the request STILL meets/exceeds the watermark
                 // because `sacred_floor` covers the whole active turn (no prior turns to drain),
                 // trim older oversized `Role::Tool` outputs in-place while keeping the most recent 4.
-                if window > 0
-                    && est(&messages).saturating_add(tool_defs_est) >= limit as u64
+                if self.compaction.is_enabled()
+                    && window > 0
+                    && self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, window)
+                        >= limit
                     && convo.trim_oversized_active_tool_results(4, 1_500) > 0
                 {
                     provider_context_stale = true;
+                    self.anchor_stale.store(true, Ordering::Relaxed);
                     messages = convo.model_history();
                     self.hooks.pre_request(&mut messages, &turn_ctx).await;
                     let stored_wire = convo.model_history();
@@ -3129,16 +3198,9 @@ impl RunningAgent {
             // request under the window (single input too large), so the user gets the
             // actionable advice instead of a silent doomed request.
             if !over_window_warned {
-                // Same conservative estimator as the emergency compaction above, so
-                // the advisory and the compaction verdict agree for CJK content.
-                let est: u32 = messages
-                    .iter()
-                    .map(|m| m.estimate_tokens_conservative() as u64)
-                    .sum::<u64>()
-                    .saturating_add(tool_defs_est)
-                    .min(u32::MAX as u64) as u32;
                 let window = self.provider.context_window();
                 let limit = input_watermark_budget(window);
+                let est = self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, window);
                 if let Some(advisory) = over_window_advisory(est, window, limit) {
                     over_window_warned = true;
                     self.emit_system_notice(
@@ -3225,14 +3287,16 @@ impl RunningAgent {
                 // Anchor the prompt size on the provider's last reported context
                 // (`prompt + completion` — the response is now part of the next
                 // prompt) plus a CONSERVATIVE estimate of the messages appended
-                // after it. `estimate_tokens_conservative` counts each CJK char as
-                // a full token, so the anchor errs HIGH; the 4K guard in the
-                // helper on top means we never under-reserve the prompt.
+                // after it. Exclude reasoning when the provider drops it on the wire.
+                let include_reasoning = !self.provider.excludes_reasoning_history();
                 let compute_anchor =
                     |msgs: &[Message], convo_ref: &Conversation, stale: bool| -> u32 {
-                        let full_estimate: u32 =
-                            msgs.iter().map(|m| m.estimate_tokens_conservative()).sum();
-                        let provider_context = if stale {
+                        let full_estimate: u32 = msgs
+                            .iter()
+                            .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
+                            .sum();
+                        let provider_context = if stale || self.anchor_stale.load(Ordering::Relaxed)
+                        {
                             0
                         } else {
                             convo_ref.last_context_tokens()
@@ -3242,7 +3306,7 @@ impl RunningAgent {
                                 .iter()
                                 .rev()
                                 .take_while(|m| m.role != crate::message::Role::Assistant)
-                                .map(|m| m.estimate_tokens_conservative())
+                                .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
                                 .sum();
                             provider_context.saturating_add(tail).max(full_estimate)
                         } else {
@@ -3259,7 +3323,10 @@ impl RunningAgent {
                 // that `max_tokens` would collapse below `MIN_SAFE_OUTPUT_BUDGET` even
                 // though byte estimation stayed under the watermark, force compaction /
                 // active-turn tool-result trimming before sending a 1-token doomed request.
-                if wire_window >= 32_768 && wire_budget < MIN_SAFE_OUTPUT_BUDGET {
+                if self.compaction.is_enabled()
+                    && wire_window >= 32_768
+                    && wire_budget < MIN_SAFE_OUTPUT_BUDGET
+                {
                     let mut compacted_any = false;
                     let has_drainable = convo
                         .messages
@@ -3374,7 +3441,11 @@ impl RunningAgent {
                 // history (sacred floor alone over the window) still terminates by surfacing
                 // the error. This is the ONLY place compaction runs mid-turn, and only after
                 // a real provider rejection — pressure never triggers it.
-                Err(e) if e.is_context_overflow() && overflow_attempt < MAX_OVERFLOW_ATTEMPTS => {
+                Err(e)
+                    if self.compaction.is_enabled()
+                        && e.is_context_overflow()
+                        && overflow_attempt < MAX_OVERFLOW_ATTEMPTS =>
+                {
                     let ov_round = round as u32;
                     let ov_attempt = u32::from(overflow_attempt) + 1;
                     let overflow_event_id = format!("overflow:{}:r{round}", turn_ctx.turn_id);
@@ -3572,18 +3643,62 @@ impl RunningAgent {
                         if let Some(step) =
                             retry_engine.next(RetryClass::OpenTransient, &request_seed, None)
                         {
+                            let max_attempts = RetryClass::OpenTransient.cap();
+                            tracing::warn!(
+                                target: "zap_kernel::retry",
+                                session_id = self.session_id.as_deref().unwrap_or(""),
+                                turn_id = turn_ctx.turn_id,
+                                round = turn_ctx.round,
+                                attempt = step.number,
+                                max = max_attempts,
+                                wait_ms = step.wait.as_millis() as u64,
+                                http_status = e.http_status,
+                                code = e.code.as_deref().unwrap_or(""),
+                                error = %e.message,
+                                "open failed; scheduling retry"
+                            );
+                            // 仅在无 HTTP 状态码（传输断连 / 首字节超时）时重建连接池，避免 5xx 误伤健康 TLS 池。
+                            if e.http_status.is_none() {
+                                self.provider.reset_connection_pool();
+                            }
+                            let (notice_kind, notice_text) = if e.is_open_timeout() {
+                                (
+                                    NoticeKind::Timeout,
+                                    i18n::format_agent_retry_open_timeout_progress(
+                                        self.timeouts.open.as_secs(),
+                                        step.number,
+                                        max_attempts,
+                                    ),
+                                )
+                            } else if let Some(status) =
+                                e.http_status.filter(|_| e.is_upstream_server_error())
+                            {
+                                (
+                                    NoticeKind::Retry,
+                                    i18n::format_agent_retry_server_error_progress(
+                                        status,
+                                        step.number,
+                                        max_attempts,
+                                    ),
+                                )
+                            } else {
+                                (
+                                    NoticeKind::Retry,
+                                    i18n::format_agent_retry_drop_progress(
+                                        step.number,
+                                        max_attempts,
+                                        false,
+                                    ),
+                                )
+                            };
                             self.emit_retry_notice(
                                 convo,
                                 &turn_ctx,
                                 &mut notice_revisions,
                                 &mut notice_anchors,
                                 &step,
-                                NoticeKind::Retry,
-                                i18n::format_agent_retry_drop_progress(
-                                    step.number,
-                                    RetryClass::OpenTransient.cap(),
-                                    false,
-                                ),
+                                notice_kind,
+                                notice_text,
                                 None,
                             )
                             .await;
@@ -3774,6 +3889,18 @@ impl RunningAgent {
                                     &request_seed,
                                     Some(retry_budget),
                                 ) {
+                                    tracing::warn!(
+                                        target: "zap_kernel::retry",
+                                        session_id = self.session_id.as_deref().unwrap_or(""),
+                                        turn_id = turn_ctx.turn_id,
+                                        round = turn_ctx.round,
+                                        attempt = step.number,
+                                        max = retry_budget,
+                                        wait_ms = step.wait.as_millis() as u64,
+                                        timeout_secs = first_token_secs,
+                                        "first-token timeout; resetting pool and retrying"
+                                    );
+                                    self.provider.reset_connection_pool();
                                     self.emit_retry_notice(
                                         convo,
                                         &turn_ctx,
@@ -3832,6 +3959,18 @@ impl RunningAgent {
                             if let Some(step) =
                                 retry_engine.next(RetryClass::Stall, &request_seed, None)
                             {
+                                tracing::warn!(
+                                    target: "zap_kernel::retry",
+                                    session_id = self.session_id.as_deref().unwrap_or(""),
+                                    turn_id = turn_ctx.turn_id,
+                                    round = turn_ctx.round,
+                                    attempt = step.number,
+                                    max = RetryClass::Stall.cap(),
+                                    wait_ms = step.wait.as_millis() as u64,
+                                    has_output = false,
+                                    "stream stalled before output; resetting pool and retrying"
+                                );
+                                self.provider.reset_connection_pool();
                                 self.emit_retry_notice(
                                     convo,
                                     &turn_ctx,
@@ -3922,6 +4061,18 @@ impl RunningAgent {
                         if let Some(step) =
                             retry_engine.next(RetryClass::Stall, &request_seed, None)
                         {
+                            tracing::warn!(
+                                target: "zap_kernel::retry",
+                                session_id = self.session_id.as_deref().unwrap_or(""),
+                                turn_id = turn_ctx.turn_id,
+                                round = turn_ctx.round,
+                                attempt = step.number,
+                                max = RetryClass::Stall.cap(),
+                                wait_ms = step.wait.as_millis() as u64,
+                                has_output = true,
+                                "stream stalled after partial output; resetting pool and retrying"
+                            );
+                            self.provider.reset_connection_pool();
                             Self::persist_partial_assistant(
                                 convo,
                                 &assistant_text,
@@ -4425,6 +4576,22 @@ impl RunningAgent {
                             if let Some(step) =
                                 retry_engine.next(RetryClass::StreamDrop, &request_seed, None)
                             {
+                                let max_attempts = RetryClass::StreamDrop.cap();
+                                tracing::warn!(
+                                    target: "zap_kernel::retry",
+                                    session_id = self.session_id.as_deref().unwrap_or(""),
+                                    turn_id = turn_ctx.turn_id,
+                                    round = turn_ctx.round,
+                                    attempt = step.number,
+                                    max = max_attempts,
+                                    wait_ms = step.wait.as_millis() as u64,
+                                    saw_stream_content,
+                                    http_status = e.http_status,
+                                    code = e.code.as_deref().unwrap_or(""),
+                                    error = %e.message,
+                                    "stream error; resetting pool and scheduling retry"
+                                );
+                                self.provider.reset_connection_pool();
                                 if saw_stream_content {
                                     Self::persist_partial_assistant(
                                         convo,
@@ -4437,18 +4604,33 @@ impl RunningAgent {
                                     );
                                     self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
                                 }
+                                let (notice_kind, notice_text) = if e.is_stream_idle_timeout() {
+                                    (
+                                        NoticeKind::Timeout,
+                                        i18n::format_agent_retry_stall_progress(
+                                            step.number,
+                                            max_attempts,
+                                            saw_stream_content,
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        NoticeKind::Retry,
+                                        i18n::format_agent_retry_drop_progress(
+                                            step.number,
+                                            max_attempts,
+                                            saw_stream_content,
+                                        ),
+                                    )
+                                };
                                 self.emit_retry_notice(
                                     convo,
                                     &turn_ctx,
                                     &mut notice_revisions,
                                     &mut notice_anchors,
                                     &step,
-                                    NoticeKind::Retry,
-                                    i18n::format_agent_retry_drop_progress(
-                                        step.number,
-                                        RetryClass::StreamDrop.cap(),
-                                        saw_stream_content,
-                                    ),
+                                    notice_kind,
+                                    notice_text,
                                     content_anchor,
                                 )
                                 .await;
@@ -4655,7 +4837,11 @@ impl RunningAgent {
                 // compare to the model window. An empty 200 at/over the window is
                 // very likely a too-large request, so don't assert it's
                 // context-independent — point at /compact instead.
-                let est_prompt: u32 = messages.iter().map(|m| m.estimate_tokens()).sum();
+                let include_reasoning = !self.provider.excludes_reasoning_history();
+                let est_prompt: u32 = messages
+                    .iter()
+                    .map(|m| m.estimate_tokens_for_wire(include_reasoning))
+                    .sum();
                 let msg = empty_exhaustion_message(
                     saw_malformed,
                     thinking_only,
@@ -4789,10 +4975,14 @@ impl RunningAgent {
             // task-boundary auto-compaction trigger NEVER fires and context grows unbounded
             // until a hard overflow or a manual /compact. (`tokens` below keeps the raw
             // provider report as-is; only the DERIVED pressure is estimated.)
+            let include_reasoning = !self.provider.excludes_reasoning_history();
             let used_tokens = if usage.prompt > 0 {
                 usage.prompt
             } else {
-                messages.iter().map(|m| m.estimate_tokens()).sum()
+                messages
+                    .iter()
+                    .map(|m| m.estimate_tokens_for_wire(include_reasoning))
+                    .sum()
             };
             let utilization = if ctx_window > 0 {
                 used_tokens as f32 / ctx_window as f32
@@ -4869,6 +5059,7 @@ impl RunningAgent {
             assistant_msg.id = Some(assistant_message_id.clone());
             convo.push(assistant_msg);
             provider_context_stale = false;
+            self.anchor_stale.store(false, Ordering::Relaxed);
             // The initial prompt has now produced its first assistant/tool round.
             // From the next boundary on, parked steers fold normally.
             initial_prompt_round = false;
@@ -4914,6 +5105,7 @@ impl RunningAgent {
                     self.compact_before_internal_continuation(
                         convo,
                         &mut internal_auto_compaction_attempted_stages,
+                        &mut midturn_auto_attempted,
                         Some(&turn_ctx),
                     )
                     .await;
@@ -4958,6 +5150,7 @@ impl RunningAgent {
                     self.compact_before_internal_continuation(
                         convo,
                         &mut internal_auto_compaction_attempted_stages,
+                        &mut midturn_auto_attempted,
                         Some(&turn_ctx),
                     )
                     .await;
@@ -8605,5 +8798,221 @@ mod synthetic_send_tests {
             seen.iter().any(|&u| u > 1000),
             "run_compaction must report live conservative estimate when meta.used_tokens is stale: {seen:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn excluded_reasoning_does_not_trigger_midturn_compaction_or_over_window() {
+        use crate::message::CompactionPlan;
+        use crate::tool::ToolRegistry;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        struct ExcludeReasoningProvider {
+            max_tokens_seen: Mutex<Vec<Option<u32>>>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for ExcludeReasoningProvider {
+            fn model_name(&self) -> &str {
+                "exclude-reasoner"
+            }
+            fn context_window(&self) -> u32 {
+                10_000
+            }
+            fn excludes_reasoning_history(&self) -> bool {
+                true
+            }
+            async fn chat_stream(
+                &self,
+                _: &[Message],
+                _: &[crate::tool::ToolDef],
+                options: &ChatOptions,
+            ) -> Result<
+                futures::stream::BoxStream<'static, crate::stream::StreamEvent>,
+                crate::stream::ProviderError,
+            > {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.max_tokens_seen
+                    .lock()
+                    .unwrap()
+                    .push(options.max_tokens);
+                Ok(Box::pin(futures::stream::iter(vec![
+                    crate::stream::StreamEvent::TextDelta("ok".into()),
+                    crate::stream::StreamEvent::Usage(crate::stream::TokenUsage {
+                        prompt: 2_500,
+                        completion: 20,
+                        cached: 0,
+                    }),
+                    crate::stream::StreamEvent::Done { truncated: false },
+                ])))
+            }
+        }
+
+        struct FailIfCompactedStrategy {
+            compacted: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl CompactionStrategy for FailIfCompactedStrategy {
+            async fn plan(&self, _view: &CompactionView<'_>) -> CompactionPlan {
+                self.compacted.fetch_add(1, Ordering::Relaxed);
+                CompactionPlan::noop()
+            }
+            fn will_summarize(&self, view: &CompactionView<'_>) -> bool {
+                view.utilization >= 0.78
+            }
+        }
+
+        let mut prior_asst = Message::assistant("done", vec![]);
+        // 超过 10K 窗口的巨大历史思考（在 reasoning_history=exclude 下不应计入 prompt）。
+        prior_asst.reasoning = Some("历史思考内容".repeat(12_000));
+        prior_asst.meta = Some(MessageMeta {
+            tokens: crate::stream::TokenUsage {
+                prompt: 2_400,
+                completion: 20,
+                cached: 0,
+            },
+            ctx_window: 10_000,
+            used_tokens: 2_400,
+            utilization: 0.24,
+            ..Default::default()
+        });
+        let snapshot = SessionSnapshot::new(vec![
+            Message::system("sys"),
+            Message::user("old q"),
+            prior_asst,
+        ]);
+
+        let provider = Arc::new(ExcludeReasoningProvider {
+            max_tokens_seen: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+        });
+        let strategy = Arc::new(FailIfCompactedStrategy {
+            compacted: AtomicUsize::new(0),
+        });
+        let mut handle = Agent::builder()
+            .provider(provider.clone())
+            .tools(ToolRegistry::new().mount(&[]))
+            .resume(snapshot)
+            .compaction(strategy.clone())
+            .compact_threshold(0.9)
+            .build()
+            .spawn();
+
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "next question".into(),
+                images: vec![],
+            })
+            .unwrap();
+        let mut warnings = Vec::new();
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::Warning(w) => warnings.push(w),
+                AgentEvent::SystemNotice(n) if n.kind == NoticeKind::Warning => {
+                    warnings.push(n.text);
+                }
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        assert_eq!(
+            strategy.compacted.load(Ordering::Relaxed),
+            0,
+            "excluded historical reasoning must not trigger compaction"
+        );
+        assert!(
+            warnings.is_empty(),
+            "excluded reasoning must not trigger over-window warning: {warnings:?}"
+        );
+        // window=10_000 -> soft_cap=1_250; prompt_anchor ~2_425 leaves >3_000 room, so max_tokens stays 1_250.
+        assert_eq!(provider.max_tokens_seen.lock().unwrap()[0], Some(1_250));
+    }
+
+    #[tokio::test]
+    async fn presend_emergency_compaction_escalates_past_noop_tier1_to_tier2() {
+        use crate::message::CompactionPlan;
+        use crate::tool::ToolRegistry;
+        use std::sync::Mutex;
+
+        let provider = Arc::new(
+            MockProvider::new(vec![vec![
+                StreamEvent::TextDelta("recovered".into()),
+                StreamEvent::Done { truncated: false },
+            ]])
+            .with_ctx_window(1_000),
+        );
+
+        struct Tier2DrainOnlyStrategy {
+            attempts_seen: Mutex<Vec<u8>>,
+        }
+
+        #[async_trait::async_trait]
+        impl CompactionStrategy for Tier2DrainOnlyStrategy {
+            async fn plan(&self, view: &CompactionView<'_>) -> CompactionPlan {
+                if let CompactTrigger::Overflow { attempt } = view.trigger {
+                    self.attempts_seen.lock().unwrap().push(attempt);
+                    if attempt >= 2 && view.messages.len() > view.sacred_floor + 1 {
+                        return CompactionPlan {
+                            drain_from: view.sacred_floor,
+                            drain_to: view.messages.len() - 1,
+                            summary: Some("<!-- jeikcode:anchor v1 -->\nsummary".into()),
+                            rewrites: vec![],
+                            resume_note: None,
+                        };
+                    }
+                }
+                CompactionPlan::noop()
+            }
+        }
+
+        let strategy = Arc::new(Tier2DrainOnlyStrategy {
+            attempts_seen: Mutex::new(Vec::new()),
+        });
+        let big_turn = "x".repeat(4_000);
+        let snapshot = SessionSnapshot::new(vec![
+            Message::system("sys"),
+            Message::user("first"),
+            Message::assistant(big_turn.as_str(), vec![]),
+        ]);
+        let mut handle = Agent::builder()
+            .provider(provider)
+            .tools(ToolRegistry::new().mount(&[]))
+            .resume(snapshot)
+            .compaction(strategy.clone())
+            .build()
+            .spawn();
+
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "go".into(),
+                images: vec![],
+            })
+            .unwrap();
+        let mut committed_epochs = 0usize;
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::Compacted {
+                    committed: true, ..
+                } => committed_epochs += 1,
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        assert_eq!(
+            *strategy.attempts_seen.lock().unwrap(),
+            vec![0, 1, 2],
+            "noop on tier 0/1 must escalate through tier 2 instead of aborting early"
+        );
+        assert_eq!(committed_epochs, 1);
     }
 }

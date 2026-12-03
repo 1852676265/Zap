@@ -199,6 +199,10 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         } else {
             format!("انقطع اتصال الشبكة، إعادة المحاولة {attempt}/{max}")
         }.into(),
+        Msg::AgentRetryOpenTimeoutProgress { timeout_secs, attempt, max } =>
+            format!("انتهت مهلة استجابة البوابة (لا توجد استجابة بعد {timeout_secs} ثانية)، إعادة المحاولة {attempt}/{max}").into(),
+        Msg::AgentRetryServerErrorProgress { status, attempt, max } =>
+            format!("خطأ في الخدمة الخلفية (HTTP {status})، إعادة المحاولة {attempt}/{max}").into(),
         Msg::AgentRetryRecovered { attempts } =>
             format!("تمت استعادة الاتصال بعد {attempts} محاولة، جارٍ المتابعة").into(),
         Msg::AgentStreamTimeoutTerminal =>

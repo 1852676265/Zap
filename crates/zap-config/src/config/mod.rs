@@ -1,7 +1,6 @@
 pub mod instructions;
 pub mod memory;
 pub mod offline;
-pub mod prompt_sections;
 pub mod provider;
 pub mod provider_preset;
 pub mod runtime_state;
@@ -16,9 +15,10 @@ use crate::proxy::ProxyConfig;
 use provider::{ModelProfileConfig, ProviderAccountConfig, ProviderConfig, ResolvedModelConfig};
 use zap_telemetry::TelemetryConfig;
 
-// DEFAULT_SYSTEM_PROMPT removed — single source of truth is now
-// config/prompt_sections.rs::UNIFIED_PROMPT (~500 tok).
-// Do NOT add prompt rules here. Edit prompt_sections.rs instead.
+// DEFAULT_SYSTEM_PROMPT removed — the single source of truth is
+// `crates/zap-coding/assets/prompts/rules.yaml` (bundled seed), with the
+// optional user override at `~/.zap/prompts/rules.yaml`.
+// Do NOT add prompt rules here.
 
 /// Windows-specific rules appended to the system prompt.
 /// Only injected on Windows builds — macOS/Linux never see these.
@@ -142,7 +142,7 @@ pub struct BashToolConfig {
     /// Default wall-clock for user `!cmd` when that path omits a timeout. Agent `bash` ignores this.
     pub default_timeout_secs: u64,
     /// Hard process lifetime from spawn, in seconds, for every tool that waits
-    /// on a spawned command (`bash`, `ast_grep`, `git clone`,
+    /// on a spawned command (`bash`, `git clone`,
     /// `web_fetch` curl fallback, `parallel_edit` build probe). Also the ceiling
     /// for user `!cmd` / `run_shell`. Agent `bash` has no per-call timeout arg.
     pub max_timeout_secs: u64,

@@ -19,8 +19,13 @@ strip = true
 # 打开后 target/release 可复用；官方 CI 若要可复现、无增量缓存，设 CARGO_INCREMENTAL=0。
 incremental = true
 
-[profile.test]
-debug = "line-tables-only" # Smaller binaries, faster linker
+[profile.dev]
+# 与 test（默认继承 dev）保持一致，确保 cargo check/build 与 cargo test 共用同一套依赖缓存
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# 关闭第三方依赖调试符号，显著减少 Windows 链接耗时与 target/debug 体积膨胀
+debug = 0
 
 # Full-product debugging (the `zap` binary), not unit tests.
 #   cargo build -p zap --bin zap --profile dbg

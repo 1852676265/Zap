@@ -139,8 +139,18 @@ impl LlmProvider for ResponsesProvider {
         self.cfg.context_window
     }
 
+    fn excludes_reasoning_history(&self) -> bool {
+        self.policy == ReasoningPolicy::Exclude
+    }
+
     fn bind_session_id(&self, session_id: &str) {
         let _ = self.session_id.set(session_id.to_string());
+    }
+
+    fn reset_connection_pool(&self) {
+        let _ = self
+            .client
+            .rebuild(zap_config::tls::should_cap_url(&self.url));
     }
 
     async fn chat_stream(
@@ -197,10 +207,12 @@ impl LlmProvider for ResponsesProvider {
             loop {
                 match tokio::time::timeout(idle_timeout, bytes.next()).await {
                     Err(_) => {
+                        let _ = client.rebuild(zap_config::tls::should_cap_url(&url));
                         yield StreamEvent::Error(ProviderError {
                             retryable: true,
                             resumable: true,
                             message: format!("stream idle timeout ({}s)", idle_timeout.as_secs()),
+                            code: Some("stream_idle_timeout".to_string()),
                             ..Default::default()
                         });
                         return;
@@ -212,6 +224,11 @@ impl LlmProvider for ResponsesProvider {
                         return;
                     }
                     Ok(Some(Err(e))) => {
+                        if retry::is_stale_connection_error(&e)
+                            || retry::chain_has_tls_corruption(&e)
+                        {
+                            let _ = client.rebuild(zap_config::tls::should_cap_url(&url));
+                        }
                         yield StreamEvent::Error(ProviderError {
                             retryable: true,
                             resumable: true,
@@ -276,8 +293,10 @@ async fn open_responses_stream(
             }
         }
         req = super::apply_session_affinity(req, session_id);
+        let was_capped = zap_config::tls::should_cap_url(url);
         let sent = match retry::send_with_ttfb(req, open_timeout).await {
             retry::OpenSend::Timeout => {
+                let _ = client.rebuild(was_capped);
                 if attempt < policy.max_attempts {
                     tokio::time::sleep(retry::compute_backoff(attempt, policy)).await;
                     attempt += 1;
@@ -307,8 +326,10 @@ async fn open_responses_stream(
                 });
             }
             Err(e) => {
+                if retry::is_stale_connection_error(&e) || retry::chain_has_tls_corruption(&e) {
+                    let _ = client.rebuild(was_capped);
+                }
                 if attempt < policy.max_attempts {
-                    let _ = client.rebuild(false);
                     tokio::time::sleep(retry::compute_backoff(attempt, policy)).await;
                     attempt += 1;
                     continue;

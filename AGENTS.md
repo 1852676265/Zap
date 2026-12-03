@@ -66,6 +66,7 @@ Prefer CI for every command below; run locally only under the CI-first exception
 
 - **Frontend (`webui/`)**: `cd webui && npm run build`.
 - **Rust (`crates/`)**: `cargo check --lib -p zap-daemon`.
+- **Rust Profile Discipline**: Local validation and unit tests MUST use the default dev/test profile (`cargo check` / `cargo test -p <crate> <filter>`). MUST NOT pass `--release` or `--profile dbg` for verification or unit tests—switching profiles triggers multi-minute cold rebuilds and duplicates tens of gigabytes of `target/` cache.
 - **Static / Lightweight**: Constants, copy, prompts, and minor configs may be committed directly without compilation.
 - **Targeted Unit Tests**: Dedicated tests (e.g., `node --test webui/src/lib/xxx.test.ts`).
 - **Missing Toolchains**: When a required toolchain is absent, skip the local run, keep the change minimal, and explicitly report what remains unverified for GitHub Actions CI.

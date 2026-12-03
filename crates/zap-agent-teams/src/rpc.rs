@@ -13,28 +13,38 @@ use serde_json::{json, Value};
 
 use crate::host::{HostProjectInfo, TeamHost};
 
+use super::lead_jobs::{
+    cancel_lead_analysis_job, cancel_lead_analysis_jobs_for_run, create_lead_analysis_job,
+    get_latest_lead_analysis_by_scope, get_lead_analysis_job, list_lead_analysis_jobs,
+    list_lead_analysis_jobs_for_run,
+};
 use super::planner::{
-    convert_triage_to_pipeline, create_pending_pipeline_run, plan_incremental_tasks,
-    plan_revision_impact, plan_team_run, IncrementalCandidate,
+    analyze_new_run_with_lead, analyze_new_run_with_lead_observed, convert_triage_to_pipeline,
+    create_pending_pipeline_run, create_run_from_analyzed_plan, plan_incremental_tasks,
+    plan_incremental_tasks_observed, plan_revision_impact, plan_revision_impact_observed,
+    plan_team_run, AnalyzeNewRunRequest, IncrementalCandidate, NewRunAnalysisResult,
+    RevisionPlanDraftNewMember, RevisionPlanProjectHint, RevisionPlanRequest,
 };
 use super::runner::{
     append_tasks_and_dispatch, cancel_team_run, dispatch_member_revision, is_run_executing,
-    pause_team_run, retry_single_task, revise_design_phase, send_member_note, start_design_phase,
-    start_or_resume_run, start_sql_design_phase,
+    pause_team_run, refresh_round_delivery_sql, retry_single_task, revise_design_phase,
+    send_member_note, start_design_phase, start_or_resume_run, start_sql_design_phase,
+    sync_task_from_native_session,
 };
 use super::store::{
     append_event_conn, confirm_sql_to_team_binding_conn, delete_custom_project_conn,
     delete_role_preset_conn, delete_run_conn, list_runs_conn, load_config_conn,
-    load_contracts_for_run_conn, load_custom_projects_conn, load_role_presets_conn, load_run_conn,
-    load_run_detail_conn, load_task_statuses_by_run_conn, load_tasks_for_run_conn,
-    reset_run_to_team_binding_conn, save_config_conn, transition_run_stage_conn,
-    update_run_design_texts_conn, update_run_draft_cas_conn, update_run_lead_agent_conn,
-    upsert_custom_project_conn, upsert_role_preset_conn, with_team_store, RevisionRoundOptions,
-    RevisionTaskTarget,
+    load_contracts_for_run_conn, load_custom_projects_conn, load_role_presets_conn,
+    load_round_conn, load_run_conn, load_run_detail_conn, load_task_statuses_by_run_conn,
+    load_tasks_for_run_conn, reset_run_to_team_binding_conn, save_config_conn,
+    transition_run_stage_conn, update_run_design_texts_conn, update_run_draft_cas_conn,
+    update_run_lead_agent_conn, upsert_custom_project_conn, upsert_role_preset_conn,
+    with_team_store, RevisionRoundOptions, RevisionTaskTarget,
 };
 use super::types::{
     clean_path_str, compute_and_assign_waves, new_team_id, normalize_domain, now_ts,
-    path_to_clean_str, RoleBindingPreset, TeamGlobalConfig, TeamImage, TeamProjectPreset, TeamTask,
+    path_to_clean_str, PlanClarificationItem, RoleBindingPreset, TeamGlobalConfig, TeamImage,
+    TeamProjectPreset, TeamTask,
 };
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +81,8 @@ struct SaveDraftPayload {
     sql_model: Option<String>,
     #[serde(default)]
     prompt_overrides: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    clarifications: Option<Vec<PlanClarificationItem>>,
 }
 
 fn default_true() -> bool {
@@ -87,11 +99,70 @@ struct ReviseMemberTargetPayload {
     task_id: String,
     note: String,
     #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
     images: Vec<TeamImage>,
     #[serde(default)]
     replace_images: bool,
     #[serde(default)]
     extra_depends_on: Vec<String>,
+}
+
+fn parse_selected_projects_from_payload(payload: &Value) -> Vec<TeamProjectPreset> {
+    payload
+        .get("selectedProjects")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    let wd = item
+                        .get("workingDir")
+                        .and_then(|v| v.as_str())
+                        .map(clean_path_str)
+                        .unwrap_or_default();
+                    if wd.is_empty() {
+                        return None;
+                    }
+                    let dom = item
+                        .get("domain")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("backend");
+                    let name = item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            Path::new(&wd)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| wd.clone())
+                        });
+                    let agent_id = item
+                        .get("agentId")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("none")
+                        .to_string();
+                    Some(TeamProjectPreset {
+                        id: format!("sel_{}", idx + 1),
+                        name,
+                        domain: normalize_domain(dom),
+                        working_dir: wd,
+                        agent_id,
+                        avatar_id: String::new(),
+                        model: String::new(),
+                        notes: String::new(),
+                        sort_order: idx,
+                        updated_at: String::new(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub async fn handle_rpc(
@@ -212,6 +283,15 @@ async fn dispatch_rpc(
                 .map_err(|e| e.to_string())?
         }
 
+        "teams:analyze_new_run" => {
+            let req = parse_analyze_new_run_request(&payload);
+            let analysis = analyze_new_run_with_lead(&host, &req, &current_wd).await?;
+            Ok(json!({
+                "success": true,
+                "analysis": analysis,
+            }))
+        }
+
         "teams:plan" => {
             let goal = payload
                 .get("goal")
@@ -231,14 +311,46 @@ async fn dispatch_rpc(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let sql_agent_id = payload
+                .get("sqlAgentId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let selected_projects = parse_selected_projects_from_payload(&payload);
             let images: Vec<TeamImage> = payload
                 .get("images")
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
+            let analyzed_plan: Option<NewRunAnalysisResult> = payload
+                .get("analyzedPlan")
+                .filter(|v| v.is_object())
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("已确认的主控分析结果格式无效: {e}"))?;
 
             let overrides = parse_prompt_map(&payload, "promptOverrides")?.unwrap_or_default();
-            if mode.trim().eq_ignore_ascii_case("triage") {
+            if let Some(analyzed) = analyzed_plan {
+                let detail = create_run_from_analyzed_plan(
+                    host.as_ref(),
+                    goal,
+                    mode,
+                    lead_model,
+                    lead_agent_id,
+                    sql_agent_id,
+                    &selected_projects,
+                    images,
+                    overrides,
+                    analyzed,
+                )
+                .await?;
+                Ok(json!({
+                    "success": true,
+                    "detail": detail,
+                    "isExecuting": false,
+                }))
+            } else if mode.trim().eq_ignore_ascii_case("triage") {
                 let detail = plan_team_run(
                     &host,
                     goal,
@@ -246,6 +358,7 @@ async fn dispatch_rpc(
                     lead_model,
                     lead_agent_id,
                     &current_wd,
+                    Some(&selected_projects),
                     None,
                     None,
                     images,
@@ -263,6 +376,8 @@ async fn dispatch_rpc(
                     goal,
                     lead_model,
                     lead_agent_id,
+                    sql_agent_id,
+                    &selected_projects,
                     None,
                     images,
                     overrides,
@@ -334,6 +449,7 @@ async fn dispatch_rpc(
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
             let live = is_run_executing(&run_id);
+            let lead_jobs = list_lead_analysis_jobs_for_run(&run_id);
             let detail = tokio::task::spawn_blocking(move || {
                 with_team_store(|s| load_run_detail_conn(&s.conn, &run_id, after_seq))
             })
@@ -345,6 +461,7 @@ async fn dispatch_rpc(
                 "success": true,
                 "detail": detail,
                 "isExecuting": live,
+                "leadJobs": lead_jobs,
             }))
         }
 
@@ -604,7 +721,7 @@ async fn dispatch_rpc(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            pause_team_run(&run_id).await?;
+            pause_team_run(&host, &run_id).await?;
             let detail = tokio::task::spawn_blocking(move || {
                 with_team_store(|s| load_run_detail_conn(&s.conn, &run_id, 0))
             })
@@ -624,7 +741,7 @@ async fn dispatch_rpc(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            cancel_team_run(&run_id).await?;
+            cancel_team_run(&host, &run_id).await?;
             let detail = tokio::task::spawn_blocking(move || {
                 with_team_store(|s| load_run_detail_conn(&s.conn, &run_id, 0))
             })
@@ -650,7 +767,11 @@ async fn dispatch_rpc(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            retry_single_task(host, &run_id, &task_id).await?;
+            let fresh_session = payload
+                .get("freshSession")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            retry_single_task(host, &run_id, &task_id, fresh_session).await?;
             let detail = tokio::task::spawn_blocking(move || {
                 with_team_store(|s| load_run_detail_conn(&s.conn, &run_id, 0))
             })
@@ -660,6 +781,73 @@ async fn dispatch_rpc(
                 "success": true,
                 "detail": detail,
                 "isExecuting": true,
+                "freshSession": fresh_session,
+            }))
+        }
+
+        "teams:sync_task_session" => {
+            let run_id = payload
+                .get("runId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let task_id = payload
+                .get("taskId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let mode = payload
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("verify")
+                .trim()
+                .to_ascii_lowercase();
+            let accept_without_verify = matches!(mode.as_str(), "accept" | "force" | "direct");
+            let outcome =
+                sync_task_from_native_session(host, &run_id, &task_id, accept_without_verify)
+                    .await?;
+            let rid_q = run_id.clone();
+            let detail = tokio::task::spawn_blocking(move || {
+                with_team_store(|s| load_run_detail_conn(&s.conn, &rid_q, 0))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            let live = is_run_executing(&run_id);
+            Ok(json!({
+                "success": true,
+                "detail": detail,
+                "isExecuting": live,
+                "syncedStatus": outcome.synced_status,
+                "verifyVerdict": outcome.verify_verdict,
+                "verifySummary": outcome.verify_summary,
+                "resumedPipeline": outcome.resumed_pipeline,
+            }))
+        }
+
+        "teams:refresh_round_sql" => {
+            let run_id = payload
+                .get("runId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let round_no = payload
+                .get("roundNo")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32);
+            let round_sql = refresh_round_delivery_sql(&run_id, round_no).await?;
+            let rid_q = run_id.clone();
+            let detail = tokio::task::spawn_blocking(move || {
+                with_team_store(|s| load_run_detail_conn(&s.conn, &rid_q, 0))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(json!({
+                "success": true,
+                "detail": detail,
+                "roundDeliverySql": round_sql,
             }))
         }
 
@@ -670,8 +858,9 @@ async fn dispatch_rpc(
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            cancel_lead_analysis_jobs_for_run(&run_id);
             if is_run_executing(&run_id) {
-                let _ = cancel_team_run(&run_id).await;
+                let _ = cancel_team_run(&host, &run_id).await;
             }
             tokio::task::spawn_blocking(move || {
                 with_team_store(|s| delete_run_conn(&mut s.conn, &run_id))
@@ -1044,6 +1233,7 @@ async fn dispatch_rpc(
             .map_err(|e| e.to_string())??;
 
             let plan = plan_incremental_tasks(
+                &host,
                 &run,
                 &existing_tasks,
                 &contracts,
@@ -1068,45 +1258,34 @@ async fn dispatch_rpc(
             if run_id.is_empty() {
                 return Err("缺少 runId".to_string());
             }
-            let primary_task_id = optional_string(&payload, "primaryTaskId")?
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let instruction = payload
-                .get("instruction")
-                .or_else(|| payload.get("note"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let images: Vec<TeamImage> = payload
-                .get("images")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
+            let rev_req = parse_revision_plan_request(&payload)?;
 
             let rid_q = run_id.clone();
-            let (run, existing_tasks, contracts) = tokio::task::spawn_blocking(move || {
-                with_team_store(|s| {
-                    let run = load_run_conn(&s.conn, &rid_q)?
-                        .ok_or_else(|| format!("未找到任务: {rid_q}"))?;
-                    let tasks = load_tasks_for_run_conn(&s.conn, &rid_q)?;
-                    let contracts = load_contracts_for_run_conn(&s.conn, &rid_q)?;
-                    Ok::<_, String>((run, tasks, contracts))
+            let (run, existing_tasks, contracts, current_round) =
+                tokio::task::spawn_blocking(move || {
+                    with_team_store(|s| {
+                        let run = load_run_conn(&s.conn, &rid_q)?
+                            .ok_or_else(|| format!("未找到任务: {rid_q}"))?;
+                        let tasks = load_tasks_for_run_conn(&s.conn, &rid_q)?;
+                        let contracts = load_contracts_for_run_conn(&s.conn, &rid_q)?;
+                        let cur_round =
+                            load_round_conn(&s.conn, &rid_q, run.current_round_no.max(1))?;
+                        Ok::<_, String>((run, tasks, contracts, cur_round))
+                    })
                 })
-            })
-            .await
-            .map_err(|e| e.to_string())??;
+                .await
+                .map_err(|e| e.to_string())??;
 
             let plan = plan_revision_impact(
+                &host,
                 &run,
                 &existing_tasks,
                 &contracts,
-                primary_task_id.as_deref(),
-                &instruction,
-                &images,
+                current_round.as_ref(),
+                &rev_req,
                 &current_wd,
             )
-            .await;
+            .await?;
             Ok(json!({
                 "success": true,
                 "plan": plan,
@@ -1130,6 +1309,42 @@ async fn dispatch_rpc(
                 .transpose()
                 .map_err(|e| format!("改造目标格式无效: {e}"))?
                 .unwrap_or_default();
+            let agent_updates: Vec<(String, String)> = raw_targets
+                .iter()
+                .filter_map(|t| {
+                    let aid = t
+                        .agent_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    Some((t.task_id.trim().to_string(), aid.to_string()))
+                })
+                .collect();
+            if !agent_updates.is_empty() {
+                let rid_upd = run_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let agents = zap_neural_memory::list_neural_agents().unwrap_or_default();
+                    with_team_store(|s| {
+                        for (tid, aid) in agent_updates {
+                            let label = if aid == "none" {
+                                String::new()
+                            } else {
+                                agents
+                                    .iter()
+                                    .find(|a| a.id == aid)
+                                    .map(|a| a.label.clone())
+                                    .unwrap_or_default()
+                            };
+                            let _ = s.conn.execute(
+                                "UPDATE team_tasks SET agent_id = ?1, agent_label = ?2 WHERE id = ?3 AND run_id = ?4",
+                                rusqlite::params![aid, label, tid, rid_upd],
+                            );
+                        }
+                        Ok(())
+                    })
+                })
+                .await;
+            }
             let targets: Vec<RevisionTaskTarget> = raw_targets
                 .into_iter()
                 .map(|t| RevisionTaskTarget {
@@ -1146,6 +1361,13 @@ async fn dispatch_rpc(
                 .get("autoStart")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let new_tasks: Vec<TeamTask> = payload
+                .get("newTasks")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("本轮新增成员格式无效: {e}"))?
+                .unwrap_or_default();
             let round_opts = RevisionRoundOptions {
                 round_requirement: optional_string(&payload, "roundRequirement")?,
                 round_title: optional_string(&payload, "roundTitle")?,
@@ -1155,8 +1377,13 @@ async fn dispatch_rpc(
                     .get("inPlaceRework")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                fresh_sessions: payload
+                    .get("freshSessions")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                new_tasks,
             };
-            let (detail, live) = dispatch_member_revision(
+            let (detail, live, retired_sessions, created_task_ids) = dispatch_member_revision(
                 host, &run_id, targets, spec_add, spec_rep, auto_start, round_opts,
             )
             .await?;
@@ -1164,11 +1391,404 @@ async fn dispatch_rpc(
                 "success": true,
                 "detail": detail,
                 "isExecuting": live,
+                "retiredSessions": retired_sessions,
+                "createdTaskIds": created_task_ids,
+            }))
+        }
+
+        "teams:start_lead_analysis" => {
+            let kind = payload
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            match kind.as_str() {
+                "new_run" => {
+                    let req = parse_analyze_new_run_request(&payload);
+                    if req.goal.trim().is_empty() && req.images.is_empty() {
+                        return Err("请先输入需求目标或上传参考截图，再让主控分析".to_string());
+                    }
+                    let req_run_id = req.run_id.clone().unwrap_or_default();
+                    let scope_key = optional_string(&payload, "scopeKey")?
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "new_run".to_string());
+                    let title = optional_string(&payload, "title")?
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            if req.mode.trim().eq_ignore_ascii_case("triage") {
+                                "跨库联合会诊 · 主控需求分析".to_string()
+                            } else {
+                                "新建任务单 · 主控代码分析".to_string()
+                            }
+                        });
+                    let model_hint = req.lead_model.clone().unwrap_or_default();
+                    let (snap, reporter, cancel) = create_lead_analysis_job(
+                        Arc::clone(&host),
+                        "new_run",
+                        &scope_key,
+                        &req_run_id,
+                        &title,
+                        &model_hint,
+                    );
+                    let host_bg = Arc::clone(&host);
+                    let wd_bg = current_wd.clone();
+                    tokio::spawn(async move {
+                        match analyze_new_run_with_lead_observed(
+                            &host_bg,
+                            &req,
+                            &wd_bg,
+                            Some(&cancel),
+                            Some(&reporter),
+                        )
+                        .await
+                        {
+                            Ok(analysis) => {
+                                if cancel.is_cancelled() {
+                                    reporter.finish_cancelled();
+                                } else {
+                                    reporter.finish_ok(json!({ "analysis": analysis }));
+                                }
+                            }
+                            Err(err) => {
+                                if cancel.is_cancelled() {
+                                    reporter.finish_cancelled();
+                                } else {
+                                    reporter.finish_err(err);
+                                }
+                            }
+                        }
+                    });
+                    Ok(json!({ "success": true, "job": snap }))
+                }
+                "revision" => {
+                    let run_id = payload
+                        .get("runId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if run_id.is_empty() {
+                        return Err("缺少 runId".to_string());
+                    }
+                    let rev_req = parse_revision_plan_request(&payload)?;
+                    if rev_req.instruction.trim().is_empty()
+                        && rev_req.sql_note.trim().is_empty()
+                        && rev_req.images.is_empty()
+                    {
+                        return Err("请先输入本轮需求或上传参考图，再发起主控智能评估".to_string());
+                    }
+                    let rid_q = run_id.clone();
+                    let (run, existing_tasks, contracts, current_round) =
+                        tokio::task::spawn_blocking(move || {
+                            with_team_store(|s| {
+                                let run = load_run_conn(&s.conn, &rid_q)?
+                                    .ok_or_else(|| format!("未找到任务: {rid_q}"))?;
+                                let tasks = load_tasks_for_run_conn(&s.conn, &rid_q)?;
+                                let contracts = load_contracts_for_run_conn(&s.conn, &rid_q)?;
+                                let cur_round =
+                                    load_round_conn(&s.conn, &rid_q, run.current_round_no.max(1))?;
+                                Ok::<_, String>((run, tasks, contracts, cur_round))
+                            })
+                        })
+                        .await
+                        .map_err(|e| e.to_string())??;
+                    if existing_tasks.is_empty() {
+                        return Err("当前任务单尚无成员，无法由主控进行评估分配".to_string());
+                    }
+                    let scope_key = optional_string(&payload, "scopeKey")?
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("revision:{run_id}"));
+                    let default_title = if rev_req.round_scope == "rework_current" {
+                        format!("返工第 {} 期 · {}", run.current_round_no.max(1), run.title)
+                    } else if rev_req.round_scope == "new_round" {
+                        format!(
+                            "第 {} 期评估 · {}",
+                            run.current_round_no.max(1) + 1,
+                            run.title
+                        )
+                    } else {
+                        format!("主控变更评估 · {}", run.title)
+                    };
+                    let title = optional_string(&payload, "title")?
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(default_title);
+                    let (snap, reporter, cancel) = create_lead_analysis_job(
+                        Arc::clone(&host),
+                        "revision",
+                        &scope_key,
+                        &run_id,
+                        &title,
+                        &run.lead_model,
+                    );
+                    let host_bg = Arc::clone(&host);
+                    let wd_bg = current_wd.clone();
+                    tokio::spawn(async move {
+                        match plan_revision_impact_observed(
+                            &host_bg,
+                            &run,
+                            &existing_tasks,
+                            &contracts,
+                            current_round.as_ref(),
+                            &rev_req,
+                            &wd_bg,
+                            Some(&cancel),
+                            Some(&reporter),
+                        )
+                        .await
+                        {
+                            Ok(plan) => {
+                                if cancel.is_cancelled() {
+                                    reporter.finish_cancelled();
+                                } else {
+                                    reporter.finish_ok(json!({ "plan": plan }));
+                                }
+                            }
+                            Err(err) => {
+                                if cancel.is_cancelled() {
+                                    reporter.finish_cancelled();
+                                } else {
+                                    reporter.finish_err(err);
+                                }
+                            }
+                        }
+                    });
+                    Ok(json!({ "success": true, "job": snap }))
+                }
+                "incremental" => {
+                    let run_id = payload
+                        .get("runId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if run_id.is_empty() {
+                        return Err("缺少 runId".to_string());
+                    }
+                    let candidates: Vec<IncrementalCandidate> = payload
+                        .get("candidates")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(|e| format!("项目候选参数无效: {e}"))?
+                        .unwrap_or_default();
+                    let user_note = optional_string(&payload, "userNote")?.unwrap_or_default();
+                    let rid_q = run_id.clone();
+                    let (run, existing_tasks, contracts) = tokio::task::spawn_blocking(move || {
+                        with_team_store(|s| {
+                            let run = load_run_conn(&s.conn, &rid_q)?
+                                .ok_or_else(|| format!("未找到任务: {rid_q}"))?;
+                            let tasks = load_tasks_for_run_conn(&s.conn, &rid_q)?;
+                            let contracts = load_contracts_for_run_conn(&s.conn, &rid_q)?;
+                            Ok::<_, String>((run, tasks, contracts))
+                        })
+                    })
+                    .await
+                    .map_err(|e| e.to_string())??;
+                    let scope_key = optional_string(&payload, "scopeKey")?
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("incremental:{run_id}"));
+                    let title = optional_string(&payload, "title")?
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("新增协同成员评估 · {}", run.title));
+                    let (snap, reporter, cancel) = create_lead_analysis_job(
+                        Arc::clone(&host),
+                        "incremental",
+                        &scope_key,
+                        &run_id,
+                        &title,
+                        &run.lead_model,
+                    );
+                    let host_bg = Arc::clone(&host);
+                    let wd_bg = current_wd.clone();
+                    tokio::spawn(async move {
+                        let plan = plan_incremental_tasks_observed(
+                            &host_bg,
+                            &run,
+                            &existing_tasks,
+                            &contracts,
+                            &candidates,
+                            &user_note,
+                            &wd_bg,
+                            Some(&cancel),
+                            Some(&reporter),
+                        )
+                        .await;
+                        if cancel.is_cancelled() {
+                            reporter.finish_cancelled();
+                        } else {
+                            reporter.finish_ok(json!({ "plan": plan }));
+                        }
+                    });
+                    Ok(json!({ "success": true, "job": snap }))
+                }
+                other => Err(format!("未知的主控分析作业类型: {other}")),
+            }
+        }
+
+        "teams:get_lead_analysis" => {
+            let job_id = optional_string(&payload, "jobId")?.unwrap_or_default();
+            let scope_key = optional_string(&payload, "scopeKey")?.unwrap_or_default();
+            let job = if !job_id.trim().is_empty() {
+                get_lead_analysis_job(&job_id)
+            } else if !scope_key.trim().is_empty() {
+                get_latest_lead_analysis_by_scope(&scope_key)
+            } else {
+                return Err("缺少 jobId 或 scopeKey".to_string());
+            };
+            Ok(json!({
+                "success": true,
+                "job": job,
+            }))
+        }
+
+        "teams:list_lead_analyses" => {
+            let jobs = list_lead_analysis_jobs();
+            Ok(json!({
+                "success": true,
+                "jobs": jobs,
+            }))
+        }
+
+        "teams:cancel_lead_analysis" => {
+            let job_id = optional_string(&payload, "jobId")?.unwrap_or_default();
+            if job_id.trim().is_empty() {
+                return Err("缺少 jobId".to_string());
+            }
+            let job = cancel_lead_analysis_job(&job_id);
+            Ok(json!({
+                "success": true,
+                "job": job,
             }))
         }
 
         other => Err(format!("未知的 zap-agent-teams RPC 动作: {other}")),
     }
+}
+
+fn parse_analyze_new_run_request(payload: &Value) -> AnalyzeNewRunRequest {
+    let run_id = payload
+        .get("runId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let goal = payload
+        .get("goal")
+        .or_else(|| payload.get("userGoal"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mode = payload
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("pipeline")
+        .to_string();
+    let lead_model = payload
+        .get("leadModel")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let lead_agent_id = payload
+        .get("leadAgentId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sql_agent_id = payload
+        .get("sqlAgentId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let selected_projects = parse_selected_projects_from_payload(payload);
+    let images: Vec<TeamImage> = payload
+        .get("images")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    AnalyzeNewRunRequest {
+        run_id,
+        goal,
+        mode,
+        lead_model,
+        lead_agent_id,
+        sql_agent_id,
+        selected_projects,
+        images,
+    }
+}
+
+fn parse_revision_plan_request(payload: &Value) -> Result<RevisionPlanRequest, String> {
+    let primary_task_id = optional_string(payload, "primaryTaskId")?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let instruction = payload
+        .get("instruction")
+        .or_else(|| payload.get("note"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let images: Vec<TeamImage> = payload
+        .get("images")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let round_scope = optional_string(payload, "roundScope")?
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let requires_sql = payload
+        .get("requiresSql")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let sql_note = optional_string(payload, "sqlNote")?
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let sql_agent_id = optional_string(payload, "sqlAgentId")?
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let separate_sql_member = payload
+        .get("separateSqlMember")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let allow_new_members = payload
+        .get("allowNewMembers")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let available_projects: Vec<RevisionPlanProjectHint> = payload
+        .get("availableProjects")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let member_image_hints: Vec<String> = payload
+        .get("memberImageHints")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let draft_new_members: Vec<RevisionPlanDraftNewMember> = payload
+        .get("draftNewMembers")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    Ok(RevisionPlanRequest {
+        primary_task_id,
+        instruction,
+        images,
+        round_scope,
+        requires_sql,
+        sql_note,
+        sql_agent_id,
+        separate_sql_member,
+        allow_new_members,
+        available_projects,
+        member_image_hints,
+        draft_new_members,
+    })
 }
 
 fn enrich_runs_json(
@@ -1259,6 +1879,7 @@ async fn save_draft_internal(
                     interface_spec: parsed.interface_spec.as_deref(),
                     prompt_overrides: parsed.prompt_overrides.as_ref(),
                     lead_agent_id: parsed.lead_agent_id.as_deref(),
+                    clarifications: parsed.clarifications.as_deref(),
                 },
             )?;
             if parsed.execution_plan.is_some() || parsed.sql_schema_draft.is_some() {
@@ -1289,6 +1910,12 @@ async fn save_draft_internal(
                 let _ = zap_neural_memory::bind_session_neural_agent(
                     &detail.run.sql_session_id,
                     &detail.run.sql_agent_id,
+                );
+            }
+            if !detail.run.lead_session_id.trim().is_empty() {
+                let _ = zap_neural_memory::bind_session_neural_agent(
+                    &detail.run.lead_session_id,
+                    &detail.run.lead_agent_id,
                 );
             }
             for t in &detail.tasks {

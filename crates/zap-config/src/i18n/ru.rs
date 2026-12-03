@@ -199,6 +199,10 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         } else {
             format!("Сетевое соединение прервано, повтор {attempt}/{max}")
         }.into(),
+        Msg::AgentRetryOpenTimeoutProgress { timeout_secs, attempt, max } =>
+            format!("Тайм-аут ответа шлюза (нет ответа более {timeout_secs}с), повтор {attempt}/{max}").into(),
+        Msg::AgentRetryServerErrorProgress { status, attempt, max } =>
+            format!("Ошибка удалённого сервиса (HTTP {status}), повтор {attempt}/{max}").into(),
         Msg::AgentRetryRecovered { attempts } =>
             format!("Соединение восстановлено после {attempts} повторов, продолжаем").into(),
         Msg::AgentStreamTimeoutTerminal =>

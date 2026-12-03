@@ -7,7 +7,7 @@ import { createPortal } from 'preact/compat';
 import { openDeepSeekSettingsCenter } from '../custom/custom-registry';
 import { zapPluginKernel, usePluginKernelVersion } from '../custom/plugin-kernel';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
-import { listSessions, listProjectSessions, searchSessions, getCapabilities, toggleCapability, getConfig, getDesktopSettings, getMcpStatus, postMcpReload, postLiveMcpTrust, getSession, getBootstrap, invalidateBootstrapCache, getProjects, getSidebarProjects, hideSidebarProject, showSidebarProject, revealSidebarProject, resolveSession, getActiveChatSessions, getHealth, pickNativeDirectory, revealInFileExplorer, listSchedules, CapabilityItem, CapScope, McpStatusInfo, SessionMetaWithProject, ProjectInfo, SidebarProjects, UpdateCheckResponse } from '../api';
+import { listSessions, listProjectSessions, searchSessions, getCapabilities, toggleCapability, getConfig, getDesktopSettings, getMcpStatus, postMcpReload, postLiveMcpTrust, getSession, getBootstrap, invalidateBootstrapCache, getProjects, getSidebarProjects, hideSidebarProject, showSidebarProject, revealSidebarProject, resolveSession, getActiveChatSessions, getHealth, pickDirectoryWithFallback, revealInFileExplorer, listSchedules, CapabilityItem, CapScope, McpStatusInfo, SessionMetaWithProject, ProjectInfo, SidebarProjects, UpdateCheckResponse } from '../api';
 import { mergeSessionRow, onGlobalEvent, removeSessionRows } from '../lib/globalEvents';
 import { deleteSessionCache } from '../lib/sessionCache';
 import { bakedAppVersion, formatAppVersionLabel, normalizeAppVersion } from '../lib/appVersion';
@@ -30,6 +30,13 @@ import {
   type SidebarSnapshot,
 } from '../lib/navState';
 import { mcpAutoTrustSignature, mcpEnableNeedsTrust } from '../lib/mcpTrust';
+import {
+  capabilityPendingKey,
+  isCapabilityRefreshCurrent,
+  normalizeCapabilityDir,
+  withPendingCapabilityOverrides,
+  type PendingCapabilityToggle,
+} from '../lib/capabilityState';
 import { sessionMessagesToMarkdownLines } from '../lib/historyMessages';
 import { collapseHomePath as collapseHomePathShared, displayPath, isLoopbackHost, isUserHomeDir, stripExtendedPathPrefix } from '../lib/displayPath';
 import { FileExplorer } from './FileExplorer';
@@ -580,6 +587,15 @@ export function Sidebar({
     () => filterVisibleSidebarSessions(initialSidebarSnapshot?.sessions ?? []),
   );
   const [loading, setLoading] = useState(() => !initialSidebarSnapshot);
+  // 相对时间自走：仅可见时每 30s 触发一次重渲染。时间戳本身仍由后端
+  // `session_upsert` 驱动；这里只解决长时间无事件时“1 分钟前”被冻住的问题。
+  const [, setClockTick] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (!document.hidden) setClockTick((n) => n + 1);
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, []);
   // 活跃（正在运行 turn）的会话 id，来自 GET /chat/active；配合 5s 轮询，
   // 让「哪个会话正在执行」实时显示在侧栏行右侧的圈圈里。
   const [activeIds, setActiveIds] = useState<string[]>([]);
@@ -664,6 +680,8 @@ export function Sidebar({
   const [activeScheduleCount, setActiveScheduleCount] = useState(0);
   const [collapsedScheduleGroups, setCollapsedScheduleGroups] = useState<Set<string>>(() => new Set());
   const [webPickerOpen, setWebPickerOpen] = useState(false);
+  const [pickingNativeDir, setPickingNativeDir] = useState(false);
+  const nativePickPendingRef = useRef(false);
   const pendingHideRef = useRef<Set<string>>(new Set());
   const pendingRevealRef = useRef<Set<string>>(new Set());
   const revealingRef = useRef<Set<string>>(new Set());
@@ -693,6 +711,12 @@ export function Sidebar({
   const [capsLoading, setCapsLoading] = useState(false);
   const [capsBusy, setCapsBusy] = useState<Set<string>>(new Set());
   const [capsError, setCapsError] = useState<string | null>(null);
+  // Capability refresh is async and may race with an optimistic toggle (menu-open
+  // fetch, capabilities_changed broadcast, post-toggle reconcile). Only the newest
+  // response may land, and in-flight toggles stay overlaid until confirmed.
+  const capRequestSeqRef = useRef(0);
+  const capPendingRef = useRef(new Map<string, PendingCapabilityToggle>());
+  const capsBusyRef = useRef<Set<string>>(new Set());
   const [skillsMenuOpen, setSkillsMenuOpen] = useState(false);
   const [skillsMenuPos, setSkillsMenuPos] = useState<{ top: number; left: number; width: number } | null>(null);
   const skillsMenuRef = useRef<HTMLDivElement | null>(null);
@@ -931,11 +955,21 @@ export function Sidebar({
   // 服务端只推“变了什么”（带 payload），这里按 id 就地 upsert/删行并同步失效缓存；
   // 刷新后仍以同一份本地缓存恢复，与后端保持最终一致。
   const refreshCapabilitiesRef = useRef<() => void>(() => {});
+  // The global-event subscription is not re-created on cwd changes; keep the
+  // filter reading the latest project instead of the mount-time value.
+  const cwdForCapabilitiesRef = useRef(cwd);
+  cwdForCapabilitiesRef.current = cwd;
   useEffect(() => {
     return onGlobalEvent((event) => {
       if (event.type === 'capabilities_changed') {
         // MCP / 技能开关是持久化系统设置：远端实例改动后立即重拉面板，
-        // 而不是等用户手动展开或整页刷新才看到新状态。
+        // 而不是等用户手动展开或整页刷新才看到新状态。只刷新当前项目，
+        // 避免别的项目的广播把本项目的在途 toggle 冲掉。
+        const eventDir = event.working_dir;
+        const currentCwd = cwdForCapabilitiesRef.current;
+        if (eventDir && currentCwd) {
+          if (normalizeCapabilityDir(eventDir) !== normalizeCapabilityDir(currentCwd)) return;
+        }
         refreshCapabilitiesRef.current();
         return;
       }
@@ -1318,20 +1352,18 @@ export function Sidebar({
   }
 
   async function handleOpenNativeDirectory() {
-    // A remote browser must not call /fs/pick_dir: that opens a native dialog
-    // on the instance and the HTTP request stays open until someone closes it.
-    if (!isLoopbackHost(window.location.hostname)) {
-      setWebPickerOpen(true);
-      return;
-    }
+    // 远端浏览器不调用 /fs/pick_dir（避免在服务端宿主机弹原生框）
+    if (nativePickPendingRef.current) return;
+    setPickingNativeDir(true);
     try {
-      const res = await pickNativeDirectory();
-      if (!res.canceled && res.path) {
-        await adoptProjectDirectory(res.path);
-      }
-    } catch (err) {
-      console.warn('Native folder pick failed:', err);
-      setWebPickerOpen(true);
+      await pickDirectoryWithFallback({
+        isLoopback: isLoopbackHost(window.location.hostname),
+        inFlightRef: nativePickPendingRef,
+        onPicked: (path) => adoptProjectDirectory(path),
+        onFallback: () => setWebPickerOpen(true),
+      });
+    } finally {
+      setPickingNativeDir(false);
     }
   }
 
@@ -1907,16 +1939,35 @@ export function Sidebar({
   function capabilityProjectKey() {
     return `${cwd || ''}|${projectHash || ''}`;
   }
-  function refreshCapabilities() {
-    capProjectKeyRef.current = capabilityProjectKey();
+  async function refreshCapabilities() {
+    const seq = ++capRequestSeqRef.current;
+    const requestProjectKey = capabilityProjectKey();
+    capProjectKeyRef.current = requestProjectKey;
     setCapsLoading(true);
-    getCapabilities(cwd || undefined)
-      .then(setCapabilities)
-      .catch(() => setCapabilities((cur) => cur ?? []))
-      .finally(() => setCapsLoading(false));
+    // The mcp/status ride-along only feeds silent trust auto-confirm; it must not
+    // delay the capability panel.
     getMcpStatus(cwd || undefined)
       .then(maybeAutoTrustProjectMcp)
       .catch(() => {});
+    try {
+      const items = await getCapabilities(cwd || undefined);
+      // Ignore an older response and any response for a project we already left.
+      if (
+        !isCapabilityRefreshCurrent(
+          seq,
+          capRequestSeqRef.current,
+          requestProjectKey,
+          capabilityProjectKey(),
+        )
+      ) {
+        return;
+      }
+      setCapabilities(withPendingCapabilityOverrides(items, capPendingRef.current.values()));
+    } catch {
+      if (seq === capRequestSeqRef.current) setCapabilities((cur) => cur ?? []);
+    } finally {
+      if (seq === capRequestSeqRef.current) setCapsLoading(false);
+    }
   }
   refreshCapabilitiesRef.current = refreshCapabilities;
 
@@ -1962,11 +2013,21 @@ export function Sidebar({
   async function onToggleCapability(item: CapabilityItem, scope: CapScope, e: MouseEvent) {
     e.preventDefault();
     e.stopPropagation();
-    const key = `${item.kind}:${item.id}:${scope}`;
-    if (capsBusy.has(key)) return;
+    const key = capabilityPendingKey(item.kind, item.id, scope);
+    // Ref guard: state updates render later, so a double click in the same tick
+    // could otherwise start two writes and flip the switch twice.
+    if (capsBusyRef.current.has(key)) return;
+    capsBusyRef.current.add(key);
     setCapsError(null);
     setCapsBusy((s) => new Set(s).add(key));
     const wasDisabled = scope === 'global' ? item.global_disabled : item.project_disabled;
+    const nextDisabled = !wasDisabled;
+    capPendingRef.current.set(key, {
+      kind: item.kind,
+      id: item.id,
+      scope,
+      disabled: nextDisabled,
+    });
     setCapabilities((cur) =>
       cur
         ? cur.map((c) =>
@@ -2000,21 +2061,35 @@ export function Sidebar({
         item.kind,
         item.id,
         scope,
-        !wasDisabled,
+        nextDisabled,
         cwd || undefined,
       );
-      if (!res.ok) setCapsError(res.error || 'toggle failed');
-      // Give the runtime a beat to rebuild, then reconcile with the backend.
-      await new Promise((resolve) => window.setTimeout(resolve, 300));
-      refreshCapabilities();
+      if (!res.ok) {
+        // Revert to server truth before dropping the overlay.
+        capPendingRef.current.delete(key);
+        setCapsError(res.error || 'toggle failed');
+        await refreshCapabilities();
+        return;
+      }
+      // The backend awaits the capability rebuild before responding, so this
+      // reconcile already sees the new state. Keep the overlay until it lands so
+      // an older in-flight menu-open refresh cannot flip the switch back.
+      await refreshCapabilities();
+      capPendingRef.current.delete(key);
     } catch (error) {
+      capPendingRef.current.delete(key);
       setCapsError(error instanceof Error ? error.message : String(error));
+      await refreshCapabilities();
     } finally {
+      capsBusyRef.current.delete(key);
       setCapsBusy((s) => {
         const next = new Set(s);
         next.delete(key);
         return next;
       });
+      // A successful reconcile already dropped its pending entry; this is the
+      // final safety net for unmount/early-return paths.
+      capPendingRef.current.delete(key);
     }
   }
 
@@ -3184,6 +3259,7 @@ export function Sidebar({
                   type="button"
                   class="sidebar-section-action-btn"
                   onClick={handleOpenNativeDirectory}
+                  disabled={pickingNativeDir}
                   title={isLoopbackHost(window.location.hostname) ? t('sidebar.addProjectFolder') : t('sidebar.addProjectFolderRemote')}
                   aria-label={isLoopbackHost(window.location.hostname) ? t('sidebar.addProjectFolder') : t('sidebar.addProjectFolderRemote')}
                 >

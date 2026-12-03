@@ -1796,6 +1796,18 @@ pub enum Msg<'a> {
         max: u32,
         has_output: bool,
     },
+    /// 网关建连后首字节等待超时重试进度（区分真实网络断连与网关无响应）。
+    AgentRetryOpenTimeoutProgress {
+        timeout_secs: u64,
+        attempt: u32,
+        max: u32,
+    },
+    /// 上游服务端 5xx 异常重试进度（区分本地断网与服务端故障）。
+    AgentRetryServerErrorProgress {
+        status: u16,
+        attempt: u32,
+        max: u32,
+    },
     /// 重试成功恢复生成后的收口提示。
     AgentRetryRecovered {
         attempts: u32,

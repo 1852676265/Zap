@@ -121,6 +121,10 @@ impl LlmProvider for OllamaProvider {
         self.cfg.context_window
     }
 
+    fn excludes_reasoning_history(&self) -> bool {
+        true
+    }
+
     fn bind_session_id(&self, session_id: &str) {
         let _ = self.session_id.set(session_id.to_string());
     }
@@ -172,7 +176,8 @@ impl LlmProvider for OllamaProvider {
                             yield StreamEvent::Error(ProviderError {
                                 retryable: false,
                                 resumable: true,
-                                message: "stream idle timeout".to_string(),
+                                message: format!("stream idle timeout ({}s)", idle.as_secs()),
+                                code: Some("stream_idle_timeout".to_string()),
                                 ..Default::default()
                             });
                             return;

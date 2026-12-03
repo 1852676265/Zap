@@ -199,6 +199,10 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         } else {
             format!("ネットワーク接続が切断されました。再試行しています（{attempt}/{max}）")
         }.into(),
+        Msg::AgentRetryOpenTimeoutProgress { timeout_secs, attempt, max } =>
+            format!("ゲートウェイ応答がタイムアウトしました（{timeout_secs} 秒応答なし）。再試行しています（{attempt}/{max}）").into(),
+        Msg::AgentRetryServerErrorProgress { status, attempt, max } =>
+            format!("上流サービスエラー（HTTP {status}）。再試行しています（{attempt}/{max}）").into(),
         Msg::AgentRetryRecovered { attempts } =>
             format!("接続が回復しました（{attempts} 回の再試行後に続行）").into(),
         Msg::AgentStreamTimeoutTerminal =>

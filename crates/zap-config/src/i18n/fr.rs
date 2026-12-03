@@ -199,6 +199,10 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         } else {
             format!("Connexion réseau perdue, tentative {attempt}/{max}")
         }.into(),
+        Msg::AgentRetryOpenTimeoutProgress { timeout_secs, attempt, max } =>
+            format!("Délai de la passerelle dépassé (aucune réponse après {timeout_secs}s), tentative {attempt}/{max}").into(),
+        Msg::AgentRetryServerErrorProgress { status, attempt, max } =>
+            format!("Erreur du service en amont (HTTP {status}), tentative {attempt}/{max}").into(),
         Msg::AgentRetryRecovered { attempts } =>
             format!("Connexion rétablie après {attempts} tentative(s), poursuite en cours").into(),
         Msg::AgentStreamTimeoutTerminal =>

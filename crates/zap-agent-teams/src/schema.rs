@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 fn format_sqlite_err(err: &rusqlite::Error) -> String {
     if let rusqlite::Error::SqliteFailure(ffi_err, msg) = err {
@@ -331,6 +331,49 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
         "team_tasks",
         "round_touched_files_json",
         "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column(
+        conn,
+        "team_tasks",
+        "delivered_sql",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "team_runs",
+        "clarifications_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column(conn, "team_tasks", "rework_sql", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(
+        conn,
+        "team_tasks",
+        "round_duration_secs",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "team_tasks",
+        "active_started_at",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "team_rounds",
+        "rework_sql_patches_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column(
+        conn,
+        "team_runs",
+        "bound_projects_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column(
+        conn,
+        "team_runs",
+        "lead_session_id",
+        "TEXT NOT NULL DEFAULT ''",
     )?;
 
     let ver: i64 = conn

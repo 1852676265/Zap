@@ -219,6 +219,10 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         } else {
             format!("網路連線中斷，正在重試 {attempt}/{max} 次")
         }.into(),
+        Msg::AgentRetryOpenTimeoutProgress { timeout_secs, attempt, max } =>
+            format!("閘道回應逾時（等待首位元組超過 {timeout_secs} 秒），正在重試 {attempt}/{max} 次").into(),
+        Msg::AgentRetryServerErrorProgress { status, attempt, max } =>
+            format!("上游服務異常（HTTP {status}），正在重試 {attempt}/{max} 次").into(),
         Msg::AgentRetryRecovered { attempts } =>
             format!("連線已恢復（重試 {attempts} 次後繼續）").into(),
         Msg::AgentStreamTimeoutTerminal =>

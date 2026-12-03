@@ -94,6 +94,21 @@ impl ProviderError {
         }
         false
     }
+
+    /// 是否为建连后等待首字节响应头超时（网关接受连接但长时间不吐响应头）。
+    pub fn is_open_timeout(&self) -> bool {
+        self.code.as_deref() == Some("open_timeout")
+    }
+
+    /// 是否为适配器底层流字节空闲超时。
+    pub fn is_stream_idle_timeout(&self) -> bool {
+        self.code.as_deref() == Some("stream_idle_timeout")
+    }
+
+    /// 是否为上游返回 HTTP 5xx 服务端异常（与本地网络断开区分）。
+    pub fn is_upstream_server_error(&self) -> bool {
+        self.http_status.is_some_and(|s| (500..600).contains(&s))
+    }
 }
 
 /// Minimal provider stream surface. Fallible: a real streaming LLM can fail

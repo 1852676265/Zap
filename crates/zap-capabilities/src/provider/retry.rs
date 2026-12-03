@@ -39,6 +39,7 @@ pub(crate) fn ttfb_timeout_error(open_timeout: Duration) -> ProviderError {
             "open failed: 等待首字节超过 {}s(网关无响应)",
             open_timeout.as_secs()
         ),
+        code: Some("open_timeout".to_string()),
         ..Default::default()
     }
 }

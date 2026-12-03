@@ -13,6 +13,7 @@ import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { useSettings } from '../settings';
 import { ModelConfigView } from './SettingsDialogs';
 import { ShortcutRecorder } from './ShortcutRecorder';
+import { TerminalCheckCard } from './TerminalCheckCard';
 
 interface SystemSettingsDialogProps {
   onClose: () => void;
@@ -31,13 +32,15 @@ interface ModuleTab {
 }
 
 export function SystemSettingsDialog({ onClose, initialTab, focusSection, onOpenUpdate }: SystemSettingsDialogProps) {
-  const { t, escUndoEnabled, setEscUndoEnabled } = useSettings();
+  const { t, escUndoEnabled, setEscUndoEnabled, chatModifiedFileAction, setChatModifiedFileAction } = useSettings();
   const [activeTab, setActiveTab] = useState<TabKey>(initialTab || 'models');
   const [closeAction, setCloseAction] = useState<'ask' | 'tray' | 'quit'>('ask');
   const [agentModePolicy, setAgentModePolicy] = useState<'memory' | 'global'>('memory');
   const [agentGlobalMode, setAgentGlobalMode] = useState<ApprovalMode>('bypass');
   const [runtimeModelSwitch, setRuntimeModelSwitch] = useState(false);
   const [autostart, setAutostart] = useState(false);
+  const [hideTaskbarIcon, setHideTaskbarIcon] = useState(false);
+  const [hideTaskbarIconSupported, setHideTaskbarIconSupported] = useState(true);
   const [toggleShortcut, setToggleShortcut] = useState('Ctrl+Alt+J');
   const [desktopLoaded, setDesktopLoaded] = useState(false);
   const [aboutLoaded, setAboutLoaded] = useState(false);
@@ -69,6 +72,10 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection, onOpen
           if (res.agent_global_mode) setAgentGlobalMode(res.agent_global_mode);
           if (typeof res.runtime_model_switch === 'boolean') setRuntimeModelSwitch(res.runtime_model_switch);
           if (typeof res.autostart === 'boolean') setAutostart(res.autostart);
+          if (typeof res.hide_taskbar_icon === 'boolean') setHideTaskbarIcon(res.hide_taskbar_icon);
+          if (typeof res.hide_taskbar_icon_supported === 'boolean') {
+            setHideTaskbarIconSupported(res.hide_taskbar_icon_supported);
+          }
           if (typeof res.toggle_shortcut === 'string') setToggleShortcut(res.toggle_shortcut);
           setDesktopLoaded(true);
         }
@@ -115,6 +122,7 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection, onOpen
         agent_global_mode: agentGlobalMode,
         runtime_model_switch: runtimeModelSwitch,
         autostart,
+        hide_taskbar_icon: hideTaskbarIcon,
         toggle_shortcut: toggleShortcut,
       });
       invalidateBootstrapCache();
@@ -151,6 +159,10 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection, onOpen
         setRuntimeModelSwitch(settings.runtime_model_switch);
       }
       if (typeof settings.autostart === 'boolean') setAutostart(settings.autostart);
+      if (typeof settings.hide_taskbar_icon === 'boolean') setHideTaskbarIcon(settings.hide_taskbar_icon);
+      if (typeof settings.hide_taskbar_icon_supported === 'boolean') {
+        setHideTaskbarIconSupported(settings.hide_taskbar_icon_supported);
+      }
       if (typeof settings.toggle_shortcut === 'string') {
         setToggleShortcut(settings.toggle_shortcut);
       }
@@ -225,6 +237,8 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection, onOpen
                   {t('settings.tabDesktop') || '系统设置'}
                 </h4>
 
+                <TerminalCheckCard />
+
                 <div class="system-settings-card-box">
                   <div class="system-settings-box-title">
                     {t('settings.startupTitle')}
@@ -248,6 +262,20 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection, onOpen
                       </span>
                     </span>
                   </label>
+
+                  {hideTaskbarIconSupported && (
+                    <label class="system-settings-radio-label system-settings-switch-row">
+                      <input
+                        type="checkbox"
+                        checked={hideTaskbarIcon}
+                        onChange={(e) => setHideTaskbarIcon((e.target as HTMLInputElement).checked)}
+                      />
+                      <span class="system-settings-switch-copy">
+                        <span class="system-settings-switch-label">{t('settings.hideTaskbarIconLabel')}</span>
+                        <span class="system-settings-inline-hint">{t('settings.hideTaskbarIconHint')}</span>
+                      </span>
+                    </label>
+                  )}
 
                   <div class="system-settings-subtitle">
                     {t('settings.shortcutTitle')}
@@ -362,6 +390,39 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection, onOpen
                         <option value="accept_edits">{t('mode.accept_edits')}</option>
                         <option value="bypass">{t('mode.auto')}</option>
                       </select>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="system-settings-card-box">
+                  <div class="system-settings-box-title">
+                    {t('settings.chatModifiedFileTitle')}
+                  </div>
+                  <div class="system-settings-box-desc">
+                    {t('settings.chatModifiedFileDesc')}
+                  </div>
+
+                  <div class="system-settings-radio-group">
+                    <label class="system-settings-radio-label">
+                      <input
+                        type="radio"
+                        name="chat_modified_file_action"
+                        value="preview"
+                        checked={chatModifiedFileAction === 'preview'}
+                        onChange={() => setChatModifiedFileAction('preview')}
+                      />
+                      <span>{t('settings.chatModifiedFilePreview')}</span>
+                    </label>
+
+                    <label class="system-settings-radio-label">
+                      <input
+                        type="radio"
+                        name="chat_modified_file_action"
+                        value="diff"
+                        checked={chatModifiedFileAction === 'diff'}
+                        onChange={() => setChatModifiedFileAction('diff')}
+                      />
+                      <span>{t('settings.chatModifiedFileDiff')}</span>
                     </label>
                   </div>
                 </div>

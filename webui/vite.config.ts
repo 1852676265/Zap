@@ -229,11 +229,13 @@ export default defineConfig(async () => {
     server: {
       host: '0.0.0.0',
       port: 5173,
+      headers: { 'X-Robots-Tag': 'noindex, nofollow, noarchive, nosnippet' },
       proxy: proxyConfig,
     },
     preview: {
       host: '0.0.0.0',
       port: 5173,
+      headers: { 'X-Robots-Tag': 'noindex, nofollow, noarchive, nosnippet' },
       proxy: proxyConfig,
     },
   };

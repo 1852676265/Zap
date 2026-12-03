@@ -5,20 +5,23 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use zap_kernel::message::Message;
-use zap_kernel::provider::{ChatOptions, ReasoningEffort, ToolChoice};
-use zap_kernel::stream::StreamEvent;
-use zap_kernel::tool::{Tool, ToolContext, ToolResult};
+use zap_kernel::middleware::{BeforeOutcome, ToolMiddleware};
+use zap_kernel::provider::ReasoningEffort;
+use zap_kernel::request::RequestCtx;
+use zap_kernel::tool::{Tool, ToolCall, ToolContext, ToolResult};
 
+use super::planner::{
+    build_aux_chat_options, stream_aux_completion_with_retry, AUX_LLM_MIN_OUTPUT_TOKENS,
+};
+use super::runner::{extract_pure_sql_blocks, normalize_sql_script_input};
 use super::store::{
     append_event_conn, load_contracts_for_run_conn, load_run_conn, load_tasks_for_run_conn,
-    upsert_contract_conn, with_team_store,
+    update_task_delivered_sql_conn, upsert_contract_conn, with_team_store,
 };
 use super::types::{domain_badge_cn, normalize_domain, truncate_chars_safe, TeamTask};
 
@@ -28,6 +31,10 @@ pub(crate) enum TeamToolAccessMode {
     ReadWrite,
     /// 严格只读（跨库联合会诊 / SQL 审稿）：仅允许只读检视工具与跨库问询，禁用命令行与写文件。
     ReadOnly,
+    /// 主控需求分析/返工评估只读模式：仅允许本地只读代码检索工具（禁用写文件、命令行及 `team_ask_peer` 嵌套二次大模型调用），并限制最大工具轮数避免无界漫游。
+    LeadReadOnly,
+    /// SQL 成员面板直出只读模式：允许只读检视、跨库问询与发布表契约/提交无截断 SQL，硬性禁用写/改文件与命令行，绝不在仓库落盘 `.sql` 文件。
+    SqlReadOnlyDelivery,
     /// 流水线 QA 验收闸门：允许只读检视、跨库问询与命令行编译/测试校验，但硬性禁用写/改文件工具与契约发布，防止越权代改业务代码。
     QaVerifyOnly,
 }
@@ -87,7 +94,52 @@ pub fn apply_session_team_tools(
             runtime
                 .extra_tools
                 .retain(|tool| team_readonly_tool(tool.name()));
-            runtime.extra_hooks.push(Arc::new(TeamReadonlyHook));
+            // 前置裁剪模型可见工具集，同时挂载中间件兜底拦截，禁止在 on_model_response 静默剥离 tool_call。
+            runtime.tool_allowlist = Some(team_readonly_allowlist());
+            runtime
+                .extra_middlewares
+                .push(Arc::new(TeamToolAccessMiddleware::new(
+                    TeamToolAccessMode::ReadOnly,
+                )));
+        }
+        TeamToolAccessMode::LeadReadOnly => {
+            runtime.mcp = false;
+            runtime.shared_mcp_registry = None;
+            // 主控只读勘察收窄至本地只读工具，禁用 `team_ask_peer` 防止嵌套二次大模型调用拖慢整个评估，
+            // 同时限定单回合最大工具轮数，避免主控在多仓库间无界探索。
+            runtime.turn_max_rounds = 12;
+            runtime
+                .extra_tools
+                .retain(|tool| team_lead_readonly_tool(tool.name()));
+            runtime.tool_allowlist = Some(team_lead_readonly_allowlist());
+            runtime
+                .extra_middlewares
+                .push(Arc::new(TeamToolAccessMiddleware::new(
+                    TeamToolAccessMode::LeadReadOnly,
+                )));
+        }
+        TeamToolAccessMode::SqlReadOnlyDelivery => {
+            runtime.mcp = false;
+            runtime.shared_mcp_registry = None;
+            runtime
+                .extra_tools
+                .retain(|tool| team_sql_delivery_tool(tool.name()));
+            if !runtime
+                .extra_tools
+                .iter()
+                .any(|t| t.name() == "team_publish_contract")
+            {
+                runtime
+                    .extra_tools
+                    .push(Arc::new(TeamPublishContractTool::new(sid.to_string())) as Arc<dyn Tool>);
+            }
+            // SQL 面板直出模式硬禁止写/改文件工具与 run_command，仅保留只读查阅 + 跨库问询 + 契约/SQL 发布。
+            runtime.tool_allowlist = Some(team_sql_delivery_allowlist());
+            runtime
+                .extra_middlewares
+                .push(Arc::new(TeamToolAccessMiddleware::new(
+                    TeamToolAccessMode::SqlReadOnlyDelivery,
+                )));
         }
         TeamToolAccessMode::QaVerifyOnly => {
             runtime.mcp = false;
@@ -95,7 +147,13 @@ pub fn apply_session_team_tools(
             runtime
                 .extra_tools
                 .retain(|tool| team_qa_verify_tool(tool.name()));
-            runtime.extra_hooks.push(Arc::new(TeamQaVerifyHook));
+            // QA 验收模式禁止暴露写/改文件工具，并通过中间件显式回传 is_error: true 引导改用 run_command 或只读工具。
+            runtime.tool_allowlist = Some(team_qa_verify_allowlist());
+            runtime
+                .extra_middlewares
+                .push(Arc::new(TeamToolAccessMiddleware::new(
+                    TeamToolAccessMode::QaVerifyOnly,
+                )));
         }
         TeamToolAccessMode::ReadWrite => {
             if !runtime
@@ -110,10 +168,11 @@ pub fn apply_session_team_tools(
         }
     }
 
-    if !runtime
-        .extra_tools
-        .iter()
-        .any(|t| t.name() == "team_ask_peer")
+    if ctx.access_mode != TeamToolAccessMode::LeadReadOnly
+        && !runtime
+            .extra_tools
+            .iter()
+            .any(|t| t.name() == "team_ask_peer")
     {
         runtime
             .extra_tools
@@ -121,38 +180,136 @@ pub fn apply_session_team_tools(
     }
 }
 
-fn team_readonly_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "code_explore" | "grep" | "read" | "glob" | "team_ask_peer" | "memory_recall"
-    )
+const TEAM_LEAD_READONLY_TOOLS: &[&str] =
+    &["code_explore", "grep", "read", "glob", "memory_recall"];
+
+const TEAM_READONLY_TOOLS: &[&str] = &[
+    "code_explore",
+    "grep",
+    "read",
+    "glob",
+    "team_ask_peer",
+    "memory_recall",
+];
+
+const TEAM_QA_VERIFY_EXTRA_TOOLS: &[&str] = &["run_command", "todo_write"];
+const TEAM_SQL_DELIVERY_EXTRA_TOOLS: &[&str] = &["team_publish_contract", "todo_write"];
+
+pub(crate) fn team_lead_readonly_tool(name: &str) -> bool {
+    TEAM_LEAD_READONLY_TOOLS.contains(&name)
+}
+
+pub(crate) fn team_readonly_tool(name: &str) -> bool {
+    TEAM_READONLY_TOOLS.contains(&name)
+}
+
+pub(crate) fn team_sql_delivery_tool(name: &str) -> bool {
+    team_readonly_tool(name) || TEAM_SQL_DELIVERY_EXTRA_TOOLS.contains(&name)
 }
 
 pub(crate) fn team_qa_verify_tool(name: &str) -> bool {
-    team_readonly_tool(name) || matches!(name, "run_command" | "todo_write")
+    team_readonly_tool(name) || TEAM_QA_VERIFY_EXTRA_TOOLS.contains(&name)
 }
 
-struct TeamReadonlyHook;
+fn team_lead_readonly_allowlist() -> Vec<String> {
+    TEAM_LEAD_READONLY_TOOLS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect()
+}
 
-#[async_trait]
-impl zap_kernel::hook::LifecycleHooks for TeamReadonlyHook {
-    async fn on_model_response(&self, response: &mut Message) {
-        // Enforced independently of customizable system text; deny shell and unknown tools.
-        response
-            .tool_calls
-            .retain(|call| team_readonly_tool(&call.name));
+fn team_readonly_allowlist() -> Vec<String> {
+    TEAM_READONLY_TOOLS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+fn team_sql_delivery_allowlist() -> Vec<String> {
+    TEAM_READONLY_TOOLS
+        .iter()
+        .chain(TEAM_SQL_DELIVERY_EXTRA_TOOLS.iter())
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+fn team_qa_verify_allowlist() -> Vec<String> {
+    TEAM_READONLY_TOOLS
+        .iter()
+        .chain(TEAM_QA_VERIFY_EXTRA_TOOLS.iter())
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+/// 团队只读 / QA 验收模式下的工具访问边界中间件。
+///
+/// 相比在 `on_model_response` 中静默剥离 `tool_calls`（会导致空回复并触发 `StopReason::Stopped` 死循环），
+/// 通过 `ToolMiddleware::before` 返回 `BeforeOutcome::Deny`，由内核保留原 `tool_call` 并显式回传
+/// `is_error: true` 的工具拒绝结果，让模型在同一回合内立即改用 `run_command` 或只读工具继续执行。
+pub(crate) struct TeamToolAccessMiddleware {
+    mode: TeamToolAccessMode,
+}
+
+impl TeamToolAccessMiddleware {
+    pub(crate) fn new(mode: TeamToolAccessMode) -> Self {
+        Self { mode }
+    }
+
+    fn is_allowed(&self, canonical_name: &str) -> bool {
+        match self.mode {
+            TeamToolAccessMode::ReadWrite => true,
+            TeamToolAccessMode::ReadOnly => team_readonly_tool(canonical_name),
+            TeamToolAccessMode::LeadReadOnly => team_lead_readonly_tool(canonical_name),
+            TeamToolAccessMode::SqlReadOnlyDelivery => team_sql_delivery_tool(canonical_name),
+            TeamToolAccessMode::QaVerifyOnly => team_qa_verify_tool(canonical_name),
+        }
+    }
+
+    fn denial_reason(&self, requested_name: &str, canonical_name: &str) -> String {
+        let display_name = if requested_name == canonical_name {
+            canonical_name.to_string()
+        } else {
+            format!("{requested_name} (canonical: {canonical_name})")
+        };
+        match self.mode {
+            TeamToolAccessMode::ReadOnly => format!(
+                "tool `{display_name}` is disabled in team read-only mode. \
+                 Do not attempt to write, edit files, or run commands; use read-only inspection tools \
+                 (read, grep, glob, code_explore, team_ask_peer, memory_recall) instead."
+            ),
+            TeamToolAccessMode::LeadReadOnly => format!(
+                "tool `{display_name}` is disabled during lead read-only codebase inspection. \
+                 Inspect linked project directories directly using read, grep, glob, code_explore, or memory_recall."
+            ),
+            TeamToolAccessMode::SqlReadOnlyDelivery => format!(
+                "tool `{display_name}` is disabled for SQL members (panel-only delivery: creating or modifying local .sql files is forbidden). \
+                 Inspect existing code read-only, publish a concise schema summary via `team_publish_contract` (`schema_or_api`; leave `sql_script` empty for large scripts), \
+                 and stream the complete executable SQL inside a ```sql``` block in your final reply."
+            ),
+            TeamToolAccessMode::QaVerifyOnly => format!(
+                "tool `{display_name}` is disabled in team QA verification mode (creating or modifying files is forbidden). \
+                 Use `run_command` to run verification commands or read-only tools (read, grep, glob, code_explore) instead."
+            ),
+            TeamToolAccessMode::ReadWrite => String::new(),
+        }
     }
 }
 
-struct TeamQaVerifyHook;
-
 #[async_trait]
-impl zap_kernel::hook::LifecycleHooks for TeamQaVerifyHook {
-    async fn on_model_response(&self, response: &mut Message) {
-        // QA gate may inspect code and run verification commands, but MUST NOT edit/write files.
-        response
-            .tool_calls
-            .retain(|call| team_qa_verify_tool(&call.name));
+impl ToolMiddleware for TeamToolAccessMiddleware {
+    async fn before(
+        &self,
+        call: &mut ToolCall,
+        tool: &Arc<dyn Tool>,
+        _rt: &RequestCtx,
+    ) -> BeforeOutcome {
+        // 按工具规范名校验，防止 `write_file`/`create_file`/`edit_file` 等别名绕过访问控制。
+        let canonical = tool.name();
+        if self.is_allowed(canonical) {
+            BeforeOutcome::Proceed
+        } else {
+            BeforeOutcome::deny(self.denial_reason(&call.name, canonical))
+        }
     }
 }
 
@@ -164,6 +321,8 @@ impl zap_kernel::hook::LifecycleHooks for TeamQaVerifyHook {
 struct PublishContractArgs {
     title: String,
     schema_or_api: String,
+    #[serde(default)]
+    sql_script: String,
     #[serde(default)]
     notes: String,
 }
@@ -198,7 +357,11 @@ impl Tool for TeamPublishContractTool {
                 },
                 "schema_or_api": {
                     "type": "string",
-                    "description": "Exact DDL statements, HTTP method + path + request/response JSON fields, status codes, or shared type definitions"
+                    "description": "Concise structured contract for downstream teammates (table/column summary, HTTP method + path + request/response JSON fields, status codes, or shared type definitions)"
+                },
+                "sql_script": {
+                    "type": "string",
+                    "description": "Optional (for SHORT SQL snippets <= 2KB only): pure executable SQL snippet. For complete or multi-statement SQL scripts, LEAVE THIS EMPTY and stream the full SQL inside a ```sql``` code block in your final reply instead — the workbench automatically captures it into the SQL delivery panel without non-streaming tool-call timeouts."
                 },
                 "notes": {
                     "type": "string",
@@ -244,6 +407,18 @@ impl Tool for TeamPublishContractTool {
             };
         }
 
+        // 优先从 sql_script 采集完整无截断纯 SQL；若 SQL 成员把完整 SQL 直接写进了 schema_or_api，在契约截断前先抽取完整 SQL
+        let delivered_sql = if !parsed.sql_script.trim().is_empty() {
+            normalize_sql_script_input(&parsed.sql_script)
+        } else if team_ctx.domain == "sql" {
+            let extracted = extract_pure_sql_blocks(&parsed.schema_or_api);
+            extracted.join("\n\n-- ----------------------------------------\n\n")
+        } else {
+            String::new()
+        };
+        let has_delivered_sql = !delivered_sql.trim().is_empty();
+
+        let is_sql_member = team_ctx.domain == "sql";
         let res = tokio::task::spawn_blocking(move || {
             with_team_store(|store| {
                 let contract = upsert_contract_conn(
@@ -255,6 +430,13 @@ impl Tool for TeamPublishContractTool {
                     &parsed.schema_or_api,
                     &parsed.notes,
                 )?;
+                if !delivered_sql.trim().is_empty() {
+                    let _ = update_task_delivered_sql_conn(
+                        &store.conn,
+                        &team_ctx.task_id,
+                        &delivered_sql,
+                    );
+                }
                 let summary = format!(
                     "{} 发布了协作契约《{}》",
                     team_ctx.actor_label, contract.title
@@ -276,10 +458,22 @@ impl Tool for TeamPublishContractTool {
         match res {
             Ok(Ok(c)) => ToolResult {
                 call_id: String::new(),
-                content: format!(
-                    "Contract '{}' (id={}) recorded in the shared team ledger. Downstream dependent tasks will receive it automatically.",
-                    c.title, c.id
-                ),
+                content: if has_delivered_sql {
+                    format!(
+                        "Contract '{}' (id={}) and complete executable SQL script recorded in the team ledger. Downstream teammates will receive the contract and the delivery panel will show the full SQL directly.",
+                        c.title, c.id
+                    )
+                } else if is_sql_member {
+                    format!(
+                        "Contract '{}' (id={}) recorded in the shared team ledger. Now stream the complete, untruncated executable SQL inside a ```sql``` block in your final reply so the workbench captures it into the SQL delivery panel.",
+                        c.title, c.id
+                    )
+                } else {
+                    format!(
+                        "Contract '{}' (id={}) recorded in the shared team ledger. Downstream dependent tasks will receive it automatically.",
+                        c.title, c.id
+                    )
+                },
                 is_error: false,
                 images: Vec::new(),
             },
@@ -974,15 +1168,13 @@ async fn synthesize_peer_answer(
     let mut rt =
         zap_coding::CodingRuntimeConfig::from_config(&config, wd, prov_opt, None, false, false);
     rt.mcp = false;
-    rt.max_tokens = Some(4096);
+    rt.max_tokens = Some(AUX_LLM_MIN_OUTPUT_TOKENS);
     let coding_cfg = rt.agent_config();
-    let options = ChatOptions {
-        max_tokens: Some(4096),
-        temperature: None,
-        tool_choice: ToolChoice::None,
-        reasoning_effort: Some(ReasoningEffort::Low),
-        ..coding_cfg.chat_options.clone()
-    };
+    let options = build_aux_chat_options(
+        &coding_cfg.chat_options,
+        AUX_LLM_MIN_OUTPUT_TOKENS,
+        ReasoningEffort::Low,
+    );
 
     let factory = crate::host::coding_provider_factory();
     let ephemeral_sid = format!("team-peer-ask-{}", uuid::Uuid::new_v4());
@@ -993,21 +1185,8 @@ async fn synthesize_peer_answer(
     };
 
     let msgs = vec![Message::user(prompt)];
-    let call_fut = async {
-        let mut stream = provider.chat_stream(&msgs, &[], &options).await.ok()?;
-        let mut text = String::new();
-        while let Some(ev) = stream.next().await {
-            match ev {
-                StreamEvent::TextDelta(delta) => text.push_str(&delta),
-                StreamEvent::Done { .. } | StreamEvent::Error(_) => break,
-                _ => {}
-            }
-        }
-        (!text.trim().is_empty()).then_some(text)
-    };
-
-    match tokio::time::timeout(Duration::from_secs(25), call_fut).await {
-        Ok(Some(ans)) => truncate_chars_safe(&ans, 2200),
+    match stream_aux_completion_with_retry(&provider, &msgs, &options, 45, 2, "ask_peer").await {
+        Ok(ans) if !ans.trim().is_empty() => truncate_chars_safe(&ans, 2200),
         _ => truncate_chars_safe(&fallback, 2200),
     }
 }

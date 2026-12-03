@@ -867,7 +867,7 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::CmdDescMemory => "Hiển thị mọi mục bộ nhớ đã lưu".into(),
         Msg::CmdDescMcp => "Hiển thị trạng thái máy chủ MCP (lệnh con: reload)".into(),
         Msg::CmdDescUndo => "Hoàn tác: quay bộ nhớ hội thoại lại một lượt (/undo hoặc /undo N)".into(),
-        Msg::CmdDescRewind => "Quay lại: khôi phục hội thoại về điểm kiểm tra trước".into(),
+        Msg::CmdDescRewind => "Quay lại: khôi phục hội thoại (tạm thời chưa hỗ trợ mã)".into(),
         Msg::CmdDescWorktree => "Cách ly bằng Git worktree (create/list/done/cleanup)".into(),
         Msg::CmdDescUpgrade => "Nâng cấp zap lên mới nhất (lệnh con: rollback)".into(),
         Msg::CmdDescPlan => "Chuyển sang chế độ Plan (khám phá chỉ đọc)".into(),
@@ -1350,6 +1350,10 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         } else {
             format!("Kết nối mạng bị gián đoạn, đang thử lại {attempt}/{max}")
         }.into(),
+        Msg::AgentRetryOpenTimeoutProgress { timeout_secs, attempt, max } =>
+            format!("Cổng phản hồi quá thời gian chờ (không có phản hồi sau {timeout_secs} giây), đang thử lại {attempt}/{max}").into(),
+        Msg::AgentRetryServerErrorProgress { status, attempt, max } =>
+            format!("Lỗi dịch vụ máy chủ (HTTP {status}), đang thử lại {attempt}/{max}").into(),
         Msg::AgentRetryRecovered { attempts } =>
             format!("Kết nối đã khôi phục sau {attempts} lần thử lại, đang tiếp tục").into(),
         Msg::AgentStreamTimeoutTerminal =>

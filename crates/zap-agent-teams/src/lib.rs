@@ -11,6 +11,7 @@
 //! - `rpc`：面向外部插件 `@zap/agent-teams` 的 `teams:*` 统一 RPC 路由
 
 pub mod host;
+mod lead_jobs;
 mod planner;
 mod prompts;
 mod rpc;
@@ -21,7 +22,10 @@ mod store;
 mod tools;
 mod types;
 
-pub use host::{HostChildTurnRequest, HostModelInfo, HostProjectInfo, TeamHost};
+pub use host::{
+    HostChildTurnEvent, HostChildTurnObserver, HostChildTurnRequest, HostModelInfo,
+    HostProjectInfo, TeamHost,
+};
 pub use rpc::handle_rpc;
 pub use tools::apply_session_team_tools;
 pub use types::{
@@ -76,6 +80,10 @@ mod tests {
             verify_feedback: String::new(),
             touched_files: Vec::new(),
             round_touched_files: Vec::new(),
+            delivered_sql: String::new(),
+            rework_sql: String::new(),
+            round_duration_secs: 0,
+            active_started_at: String::new(),
             started_at: String::new(),
             updated_at: "2026-11-18 10:00:00".to_string(),
             finished_at: String::new(),
@@ -182,6 +190,7 @@ mod tests {
                 interface_spec: None,
                 prompt_overrides: Some(&empty),
                 lead_agent_id: None,
+                clarifications: None,
             },
         )
         .unwrap();
@@ -283,6 +292,7 @@ mod tests {
             stage: "awaiting_approval".into(),
             requires_db: true,
             execution_plan: String::new(),
+            clarifications: Vec::new(),
             sql_schema_draft: String::new(),
             interface_spec: String::new(),
             delivery_sql: String::new(),
@@ -292,11 +302,13 @@ mod tests {
             sql_session_id: String::new(),
             prompt_overrides: std::collections::BTreeMap::new(),
             goal_images: Vec::new(),
+            bound_projects: Vec::new(),
             revision: 1,
             auto_verify: true,
             max_repairs: 2,
             lead_model: String::new(),
             lead_agent_id: "none".to_string(),
+            lead_session_id: String::new(),
             current_round_no: 1,
             source_triage_id: String::new(),
             synthesis_report: String::new(),
@@ -478,7 +490,7 @@ mod tests {
             media_type: "image/png".into(),
             data: "BASE64IMG".into(),
         };
-        schedule_revision_conn(
+        let outcome = schedule_revision_conn(
             &mut conn,
             "r1",
             &[
@@ -503,6 +515,16 @@ mod tests {
             &RevisionRoundOptions::default(),
         )
         .unwrap();
+        assert!(outcome.starting_new_round);
+        let retired_ids: Vec<&str> = outcome
+            .retired_sessions
+            .iter()
+            .map(|r| r.session_id.as_str())
+            .collect();
+        assert_eq!(
+            retired_ids,
+            vec!["sess-be", "sess-fea", "sess-mob", "sql-session"]
+        );
 
         let detail = load_run_detail_conn(&conn, "r1", 0).unwrap().unwrap();
         assert_eq!(detail.run.status, "running");
@@ -517,10 +539,18 @@ mod tests {
         assert_eq!(be2.wave, 1);
         assert_eq!(be2.images.len(), 1);
         assert_eq!(be2.revision_note, "把路径改为 /api/system/announcements");
+        // 开启新一期后，旧期 session_id 必须清空以便新开独立会话，同时保留单调递增的 attempt 供期次归属判定
+        assert!(be2.session_id.is_empty());
+        assert_eq!(be2.attempt, 1);
         assert_eq!(fea2.status, "pending");
         assert_eq!(fea2.wave, 2);
+        assert!(fea2.session_id.is_empty());
         assert!(fea2.depends_on.contains(&"t-be".to_string()));
         assert_eq!(mob2.status, "completed");
+        assert!(mob2.session_id.is_empty());
+        // 第 1 期存档保留交付内容，同时清空已淘汰的旧 session_id 避免死链接
+        let r1_snap = detail.rounds.iter().find(|r| r.round_no == 1).unwrap();
+        assert!(r1_snap.tasks.iter().all(|t| t.session_id.is_empty()));
 
         // Completing the revised backend task clears revision_note and archives it into description
         let (_, att) = claim_task_attempt_conn(&conn, "t-be", "sess-be", "abc", "running").unwrap();
@@ -726,6 +756,7 @@ mod tests {
             sql_schema_draft: "ALTER TABLE sys_notice ADD COLUMN is_top INT DEFAULT 0;".into(),
             interface_spec: "GET /api/notice 新增 isTop 字段".into(),
             delivery_sql: "ALTER TABLE sys_notice ADD COLUMN is_top INT DEFAULT 0;".into(),
+            rework_sql_patches: vec![],
             synthesis_report: "第 2 期交付完成".into(),
             tasks: r2_snaps,
             contracts: vec![],
@@ -871,9 +902,11 @@ mod tests {
         let res = super::planner::RevisionPlanResult {
             cascading: true,
             summary: "需要改表与接口联动".into(),
+            analysis: String::new(),
             interface_spec_addition: String::new(),
             requires_sql: true,
             members: vec![],
+            new_members: vec![],
         };
         assert_eq!(serde_json::to_value(&res).unwrap()["requiresSql"], true);
     }
@@ -1226,6 +1259,7 @@ mod tests {
             sql_schema_draft: String::new(),
             interface_spec: String::new(),
             delivery_sql: "ALTER TABLE sys_announcement ADD maintenance_end_time TIMESTAMP;".into(),
+            rework_sql_patches: vec![],
             synthesis_report: "第 2 期首版交付总结".into(),
             tasks: vec![
                 build_round_task_snapshot(&be, true, "后端支持维护结束时间", false),
@@ -1257,6 +1291,7 @@ mod tests {
                 requires_sql: Some(false),
                 sql_note: None,
                 in_place_rework: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1279,5 +1314,1745 @@ mod tests {
         assert!(round2.requirement.contains("增加维护结束时间与 5 秒倒计时"));
         assert!(round2.requirement.contains("修复第 2 期倒计时按钮禁用逻辑"));
         assert!(load_round_conn(&conn, &run.id, 3).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn team_qa_and_readonly_deny_write_with_error_tool_result_instead_of_stripping() {
+        use super::tools::{
+            apply_session_team_tools, register_team_session_ctx, unregister_team_session_ctx,
+            ActiveTeamSessionCtx, TeamToolAccessMiddleware, TeamToolAccessMode,
+        };
+        use futures::stream::{self, BoxStream};
+        use futures::StreamExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use zap_capabilities::tools::WriteFileTool;
+        use zap_kernel::agent::Agent;
+        use zap_kernel::event::{AgentCommand, AgentEvent, StopReason};
+        use zap_kernel::message::{Message, Role};
+        use zap_kernel::middleware::ToolMiddleware;
+        use zap_kernel::provider::{ChatOptions, LlmProvider};
+        use zap_kernel::request::RequestCtx;
+        use zap_kernel::stream::{ProviderError, StreamEvent};
+        use zap_kernel::tool::{Tool, ToolCall, ToolDef, ToolRegistry};
+
+        // 1) apply_session_team_tools 必须通过 tool_allowlist + extra_middlewares 拦截，
+        // 绝不再挂会静默剥离 tool_calls 的 extra_hooks。
+        let sid_qa = format!("test-qa-{}", uuid::Uuid::new_v4().simple());
+        register_team_session_ctx(
+            &sid_qa,
+            ActiveTeamSessionCtx {
+                run_id: "r1".into(),
+                task_id: "t1".into(),
+                domain: "qa".into(),
+                actor_label: "QA".into(),
+                provider_name: String::new(),
+                access_mode: TeamToolAccessMode::QaVerifyOnly,
+            },
+        );
+        let cfg = zap_config::config::Config::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rt_qa =
+            zap_coding::CodingRuntimeConfig::from_config(&cfg, tmp.path(), None, None, true, false);
+        apply_session_team_tools(&mut rt_qa, Some(&sid_qa));
+        unregister_team_session_ctx(&sid_qa);
+
+        assert!(
+            rt_qa.extra_hooks.is_empty(),
+            "QA mode must not attach on_model_response hooks that strip tool_calls"
+        );
+        assert_eq!(rt_qa.extra_middlewares.len(), 1);
+        let qa_allow = rt_qa.tool_allowlist.as_ref().expect("QA allowlist set");
+        assert!(qa_allow.iter().any(|t| t == "run_command"));
+        assert!(qa_allow.iter().any(|t| t == "read"));
+        assert!(!qa_allow.iter().any(|t| t == "write"));
+        assert!(!qa_allow.iter().any(|t| t == "edit"));
+
+        let sid_ro = format!("test-ro-{}", uuid::Uuid::new_v4().simple());
+        register_team_session_ctx(
+            &sid_ro,
+            ActiveTeamSessionCtx {
+                run_id: "r1".into(),
+                task_id: "t2".into(),
+                domain: "backend".into(),
+                actor_label: "BE".into(),
+                provider_name: String::new(),
+                access_mode: TeamToolAccessMode::ReadOnly,
+            },
+        );
+        let mut rt_ro =
+            zap_coding::CodingRuntimeConfig::from_config(&cfg, tmp.path(), None, None, true, false);
+        apply_session_team_tools(&mut rt_ro, Some(&sid_ro));
+        unregister_team_session_ctx(&sid_ro);
+
+        assert!(
+            rt_ro.extra_hooks.is_empty(),
+            "ReadOnly mode must not attach on_model_response hooks that strip tool_calls"
+        );
+        assert_eq!(rt_ro.extra_middlewares.len(), 1);
+        let ro_allow = rt_ro
+            .tool_allowlist
+            .as_ref()
+            .expect("ReadOnly allowlist set");
+        assert!(ro_allow.iter().any(|t| t == "read"));
+        assert!(!ro_allow.iter().any(|t| t == "write"));
+        assert!(!ro_allow.iter().any(|t| t == "run_command"));
+
+        // 2) 中间件直接按规范名拦截 `write` 及其别名 `write_file`（如写 AppData/Local/Temp）。
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let req_ctx = RequestCtx::new(tx, None);
+        let write_tool: Arc<dyn Tool> = Arc::new(WriteFileTool);
+        let qa_mw = TeamToolAccessMiddleware::new(TeamToolAccessMode::QaVerifyOnly);
+        let mut alias_call = ToolCall {
+            id: "c_alias".into(),
+            name: "write_file".into(),
+            arguments: r#"{"path":"C:/Users/demo/AppData/Local/Temp/qa.py","content":"print(1)"}"#
+                .into(),
+        };
+        let outcome = qa_mw.before(&mut alias_call, &write_tool, &req_ctx).await;
+        assert!(outcome.is_deny());
+        assert!(
+            outcome
+                .deny_reason()
+                .is_some_and(|r| r.contains("run_command")),
+            "QA deny reason should guide model to run_command: {outcome:?}"
+        );
+
+        let ro_mw = TeamToolAccessMiddleware::new(TeamToolAccessMode::ReadOnly);
+        let mut ro_call = ToolCall {
+            id: "c_ro".into(),
+            name: "write".into(),
+            arguments: r#"{"path":"C:/Users/demo/AppData/Local/Temp/ro.txt","content":"x"}"#.into(),
+        };
+        let ro_outcome = ro_mw.before(&mut ro_call, &write_tool, &req_ctx).await;
+        assert!(ro_outcome.is_deny());
+        assert!(
+            ro_outcome
+                .deny_reason()
+                .is_some_and(|r| r.contains("read-only")),
+            "ReadOnly deny reason should guide model to read-only tools: {ro_outcome:?}"
+        );
+
+        // 3) 端到端内核 turn：即使模型在首轮空文本直接发 `write`，也不能静默剥离导致空回复 StopReason::Stopped，
+        // 而是回传 is_error=true 的 ToolResult，让模型在第二轮改用验证命令/报告完成回合。
+        struct QaRetryProvider {
+            round: AtomicUsize,
+            observed_tool_result: Arc<Mutex<Option<(String, String, bool)>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for QaRetryProvider {
+            fn model_name(&self) -> &str {
+                "qa-mock"
+            }
+
+            async fn chat_stream(
+                &self,
+                messages: &[Message],
+                _tools: &[ToolDef],
+                _options: &ChatOptions,
+            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+                let r = self.round.fetch_add(1, Ordering::SeqCst);
+                if r == 0 {
+                    Ok(stream::iter(vec![
+                        StreamEvent::ToolCall(ToolCall {
+                            id: "call_qa_write".into(),
+                            name: "write".into(),
+                            arguments:
+                                r#"{"path":"C:/Users/demo/AppData/Local/Temp/check.py","content":"1"}"#
+                                    .into(),
+                        }),
+                        StreamEvent::Done { truncated: false },
+                    ])
+                    .boxed())
+                } else {
+                    if let Some(tr) = messages.iter().rev().find(|m| m.role == Role::Tool) {
+                        *self.observed_tool_result.lock().unwrap() = Some((
+                            tr.tool_call_id.clone().unwrap_or_default(),
+                            tr.text.clone(),
+                            tr.is_error,
+                        ));
+                    }
+                    Ok(stream::iter(vec![
+                        StreamEvent::TextDelta("QA verified via run_command".into()),
+                        StreamEvent::Done { truncated: false },
+                    ])
+                    .boxed())
+                }
+            }
+        }
+
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(WriteFileTool));
+        let observed = Arc::new(Mutex::new(None));
+        let provider = Arc::new(QaRetryProvider {
+            round: AtomicUsize::new(0),
+            observed_tool_result: Arc::clone(&observed),
+        });
+        let agent = Agent::builder()
+            .provider(provider)
+            .tools(reg.mount(&["write"]))
+            .middleware(Arc::new(TeamToolAccessMiddleware::new(
+                TeamToolAccessMode::QaVerifyOnly,
+            )))
+            .build();
+        let mut handle = agent.spawn();
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "run qa verification".into(),
+                images: vec![],
+            })
+            .unwrap();
+
+        let mut final_text = String::new();
+        let mut emitted_results = Vec::new();
+        let mut stop_reason = None;
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::TextDelta(t) => final_text.push_str(&t),
+                AgentEvent::ToolResult { result } => emitted_results.push(result),
+                AgentEvent::TurnComplete { reason } => {
+                    stop_reason = Some(reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        assert_eq!(stop_reason, Some(StopReason::Stopped));
+        assert_eq!(final_text, "QA verified via run_command");
+        assert_eq!(emitted_results.len(), 1);
+        assert_eq!(emitted_results[0].call_id, "call_qa_write");
+        assert!(emitted_results[0].is_error);
+        assert!(emitted_results[0].content.contains("run_command"));
+
+        let seen = observed.lock().unwrap().clone();
+        assert!(
+            seen.as_ref().is_some_and(|(id, text, is_err)| {
+                id == "call_qa_write" && *is_err && text.contains("blocked:")
+            }),
+            "model must receive explicit is_error=true tool_result instead of silent drop: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn extract_latest_native_turn_outcome_reads_only_latest_real_user_turn() {
+        use zap_kernel::message::{Message, Role, TURN_DIAGNOSTIC_ORIGIN};
+        use zap_kernel::tool::ToolCall;
+
+        fn mk_msg(role: Role, text: &str) -> Message {
+            Message {
+                id: None,
+                created_at_ms: 0,
+                role,
+                text: text.to_string(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                is_error: false,
+                meta: None,
+                synthetic: false,
+                autonomous_turn: false,
+                internal_origin: None,
+                reasoning: None,
+                reasoning_blocks: Vec::new(),
+                images: Vec::new(),
+                notice: None,
+            }
+        }
+
+        let mut old_edit = mk_msg(Role::Assistant, "old turn text that must not leak");
+        old_edit.tool_calls.push(ToolCall {
+            id: "tc_old".into(),
+            name: "edit".into(),
+            arguments: r#"{"path":"src/Old.java"}"#.into(),
+        });
+
+        let mut new_edit = mk_msg(Role::Assistant, "");
+        new_edit.tool_calls.push(ToolCall {
+            id: "tc_new".into(),
+            name: "write".into(),
+            arguments: r#"{"path":"src\\ReportController.java"}"#.into(),
+        });
+
+        let mut diag = mk_msg(Role::Assistant, "diagnostic noise");
+        diag.internal_origin = Some(TURN_DIAGNOSTIC_ORIGIN.to_string());
+
+        let final_pass = mk_msg(Role::Assistant, "QA 最终验收结论：PASS（通过）");
+
+        let messages = vec![
+            mk_msg(Role::User, "full initial prompt"),
+            old_edit,
+            mk_msg(Role::User, "继续"),
+            new_edit,
+            diag,
+            final_pass,
+        ];
+
+        let (text, files) = super::runner::extract_latest_native_turn_outcome(&messages);
+        assert_eq!(text, "QA 最终验收结论：PASS（通过）");
+        assert_eq!(files, vec!["src/ReportController.java".to_string()]);
+    }
+
+    #[test]
+    fn retry_continue_prompt_is_concise_and_avoids_full_prompt_bloat() {
+        let mut t = dummy_task("t_qa", "qa", vec!["t_be"]);
+        t.title = "联调验证报表中心框架端到端流程与扩展性".into();
+
+        let empty_p = super::runner::render_retry_continue_prompt(
+            &t,
+            true,
+            "智能体未产生任何有效输出或代码变更\n请实际检查目标代码库",
+        );
+        assert!(empty_p.starts_with("继续。"));
+        assert!(empty_p.contains("请勿重复"));
+        assert!(empty_p.chars().count() < 260);
+
+        let err_p = super::runner::render_retry_continue_prompt(
+            &t,
+            false,
+            "缺少 /api/report/tree 权限注解",
+        );
+        assert!(err_p.starts_with("继续。"));
+        assert!(err_p.contains("缺少 /api/report/tree 权限注解"));
+        assert!(err_p.chars().count() < 300);
+    }
+
+    #[test]
+    fn fresh_session_id_is_distinct_and_isolated() {
+        let wd = std::path::Path::new("D:/Projects/Zap");
+        let a = super::sessions::fresh_session_id_for_binding("team_r1_t1", wd).unwrap();
+        let b = super::sessions::fresh_session_id_for_binding("team_r1_t1", wd).unwrap();
+        assert_ne!(a, b);
+        assert!(a.starts_with("team_r1_t1-"));
+    }
+
+    #[test]
+    fn extract_round_delivery_sql_reads_touched_sql_files_and_revision_implies_report_sql() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(format!(
+                "test_sql_extract_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+        let sql_sub = dir.join("sql");
+        std::fs::create_dir_all(&sql_sub).unwrap();
+        let f1 = sql_sub.join("01_ddl.sql");
+        let f2 = sql_sub.join("02_init.sql");
+        std::fs::write(&f1, "\u{feff}CREATE TABLE Sys_Report (ID INT);").unwrap();
+        std::fs::write(&f2, "INSERT INTO Sys_Report VALUES (1);").unwrap();
+
+        let mut t = dummy_task("t_be", "backend", vec![]);
+        t.working_dir = dir.to_string_lossy().replace('\\', "/");
+        t.round_touched_files = vec![
+            "sql/02_init.sql".into(),
+            "sql/01_ddl.sql".into(),
+            "src/Main.java".into(),
+        ];
+
+        let out = super::runner::extract_round_delivery_sql("", &[], &[&t]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(out.contains("-- === 文件: sql/01_ddl.sql ==="));
+        assert!(out.contains("CREATE TABLE Sys_Report (ID INT);"));
+        assert!(out.contains("-- === 文件: sql/02_init.sql ==="));
+        assert!(out.contains("INSERT INTO Sys_Report VALUES (1);"));
+        assert!(
+            out.find("01_ddl.sql").unwrap() < out.find("02_init.sql").unwrap(),
+            "sql files should be sorted deterministically"
+        );
+
+        assert!(super::planner::revision_implies_sql(
+            "新增一份员工花名册配置表初始化脚本"
+        ));
+        assert!(super::planner::revision_implies_sql(
+            "把 02 报表脚本里的 IF/GO 去掉"
+        ));
+        assert!(!super::planner::revision_implies_sql(
+            "调整前端报表页面按钮颜色和间距"
+        ));
+    }
+
+    #[test]
+    fn repo_conventions_verifier_slicing_contract_paths_and_clarifications_work() {
+        use super::prompts::inspect_repo_conventions;
+        use super::runner::{extract_api_paths_from_text, slice_meaningful_source_content};
+        use super::store::{
+            create_run_with_tasks_conn, load_run_detail_conn, update_run_draft_cas_conn,
+            RunDraftExtras,
+        };
+        use super::types::{format_confirmed_clarifications, PlanClarificationItem};
+
+        // 1. Repo convention probe captures stack, routes, wrappers, permissions & table style
+        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(format!("test_repo_conv_{}", uuid::Uuid::new_v4().simple()));
+        let ctrl_dir = repo.join("src").join("controller");
+        std::fs::create_dir_all(&ctrl_dir).unwrap();
+        std::fs::write(
+            repo.join("pom.xml"),
+            "<project><dependencies><artifactId>spring-boot-starter-web</artifactId><artifactId>DmJdbcDriver18</artifactId><artifactId>mybatis-plus-boot-starter</artifactId></dependencies></project>",
+        )
+        .unwrap();
+        std::fs::write(
+            ctrl_dir.join("SysRoleController.java"),
+            r#"package com.demo.controller;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping("/sys/role")
+public class SysRoleController {
+    @RequiresPermissions("system:role:export")
+    @PostMapping("/export.do")
+    public AjaxResult export() { return AjaxResult.success(); }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ctrl_dir.join("SysRoleMapper.sql"),
+            "CREATE TABLE SYS_ROLE_EXT (ID BIGINT PRIMARY KEY);",
+        )
+        .unwrap();
+
+        let conv = inspect_repo_conventions(&repo);
+        let _ = std::fs::remove_dir_all(&repo);
+        assert!(conv.contains("SpringBoot"));
+        assert!(conv.contains("DM8(Dameng)"));
+        assert!(conv.contains("/sys/role"));
+        assert!(conv.contains("AjaxResult"));
+        assert!(conv.contains("system:role:export"));
+        assert!(conv.contains("SYS_ROLE_EXT"));
+
+        // 2. Verifier source slicer skips long import headers and preserves newly added tail methods
+        let mut long_java = String::from("package com.demo;\n");
+        for i in 0..80 {
+            long_java.push_str(&format!("import com.demo.dep.UnusedDependencyClass{i};\n"));
+        }
+        long_java.push_str("public class BigService {\n");
+        for i in 0..40 {
+            long_java.push_str(&format!(
+                "    public void legacyMethod{i}() {{ /* filler */ }}\n"
+            ));
+        }
+        long_java.push_str("    public AjaxResult newlyAddedCountdownCheck(String endTime) { return AjaxResult.success(endTime); }\n}\n");
+
+        let sliced = slice_meaningful_source_content(&long_java, 700);
+        assert!(!sliced.contains("UnusedDependencyClass0"));
+        assert!(sliced.contains("public class BigService"));
+        assert!(sliced.contains("newlyAddedCountdownCheck"));
+
+        // 3. API path extractor distinguishes REST endpoints from source file paths
+        let paths = extract_api_paths_from_text(
+            "POST `/sys/announcement/unreadList.do` and GET `/api/v2/roles/export`, touched `/src/SysRoleController.java`",
+        );
+        assert!(paths.contains(&"/sys/announcement/unreadList.do".to_string()));
+        assert!(paths.contains(&"/api/v2/roles/export".to_string()));
+        assert!(!paths.iter().any(|p| p.ends_with(".java")));
+
+        // 4. Clarifications roundtrip through SQLite and format cleanly into confirmed decisions
+        let mut conn = setup_mem_team_db();
+        let mut r = persistence_run();
+        r.clarifications = vec![PlanClarificationItem {
+            id: "q1".into(),
+            question: "倒计时 5 秒结束后如何处理？".into(),
+            options: vec!["解锁关闭按钮由用户手动点击".into(), "自动关闭弹窗".into()],
+            selected: "解锁关闭按钮由用户手动点击".into(),
+            custom_note: String::new(),
+        }];
+        create_run_with_tasks_conn(&mut conn, &r, &[]).unwrap();
+        let loaded = load_run_detail_conn(&conn, "r1", 0).unwrap().unwrap();
+        assert_eq!(loaded.run.clarifications.len(), 1);
+        assert_eq!(
+            loaded.run.clarifications[0].selected,
+            "解锁关闭按钮由用户手动点击"
+        );
+
+        let updated_clars = vec![PlanClarificationItem {
+            id: "q1".into(),
+            question: "倒计时 5 秒结束后如何处理？".into(),
+            options: vec!["解锁关闭按钮由用户手动点击".into(), "自动关闭弹窗".into()],
+            selected: "自动关闭弹窗".into(),
+            custom_note: "右上角同步显示剩余秒数".into(),
+        }];
+        update_run_draft_cas_conn(
+            &mut conn,
+            "r1",
+            Some(loaded.run.revision),
+            "roundtrip",
+            true,
+            2,
+            "",
+            Some(true),
+            &[],
+            &RunDraftExtras {
+                clarifications: Some(&updated_clars),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let reloaded = load_run_detail_conn(&conn, "r1", 0).unwrap().unwrap();
+        let formatted = format_confirmed_clarifications(&reloaded.run.clarifications);
+        assert!(formatted.contains("自动关闭弹窗 (右上角同步显示剩余秒数)"));
+    }
+
+    #[test]
+    fn in_session_revision_prompt_is_concise_and_omits_full_baseline_spec() {
+        use super::prompts::render_in_session_revision_prompt;
+
+        let mut run = persistence_run();
+        run.current_round_no = 3;
+        run.interface_spec = "HUGE_LEGACY_INTERFACE_SPEC_SHOULD_NOT_REPEAT".into();
+        run.sql_schema_draft = "CREATE TABLE HUGE_LEGACY_SQL_DRAFT (id INT);".into();
+
+        let mut task = dummy_task("t_sql", "sql", vec![]);
+        task.project_name = "SQL增量脚本".into();
+        task.title = "数据库增量脚本".into();
+        task.description = "HUGE_ROUND1_ORIGINAL_DESCRIPTION_SHOULD_NOT_REPEAT".into();
+        task.revision_note = "把刚刚 DDL 语句表名前面加上 dbo.".into();
+
+        let prompt = render_in_session_revision_prompt(&run, &task, true, &[], &[], true);
+        assert!(prompt.contains("第 3 期返工修正"));
+        assert!(prompt.contains("把刚刚 DDL 语句表名前面加上 dbo."));
+        assert!(prompt.contains("team_publish_contract"));
+        assert!(!prompt.contains("HUGE_LEGACY_INTERFACE_SPEC_SHOULD_NOT_REPEAT"));
+        assert!(!prompt.contains("HUGE_LEGACY_SQL_DRAFT"));
+        assert!(!prompt.contains("HUGE_ROUND1_ORIGINAL_DESCRIPTION_SHOULD_NOT_REPEAT"));
+    }
+
+    #[test]
+    fn new_round_retires_sql_and_historical_round_sessions_while_in_place_rework_preserves_current()
+    {
+        use super::store::{load_round_conn, load_run_conn};
+
+        let mut conn = setup_mem_team_db();
+        let mut run = persistence_run();
+        run.status = "completed".into();
+        run.stage = "completed".into();
+        run.current_round_no = 2;
+        run.sql_session_id = "team_r1_sql_designer".into();
+
+        let mut sql_task = dummy_task("t_sql", "sql", vec![]);
+        sql_task.status = "completed".into();
+        sql_task.session_id = "team_r1_t_sql_r2-hash-aaa".into();
+        sql_task.project_hash = "0123456789abcdef".into();
+        sql_task.attempt = 2;
+
+        let mut be = dummy_task("t_be", "backend", vec!["t_sql".into()]);
+        be.status = "completed".into();
+        be.session_id = "team_r1_t_be_r2-hash-bbb".into();
+        be.project_hash = "fedcba9876543210".into();
+        be.attempt = 2;
+
+        create_run_with_tasks_conn(&mut conn, &run, &[sql_task.clone(), be.clone()]).unwrap();
+
+        // 存档一个残留旧 session_id 的第 1 期快照
+        let mut r1_be = build_round_task_snapshot(&be, true, "一期后端", true);
+        r1_be.session_id = "team_r1_t_be_r1-legacy".into();
+        let r1 = TeamRound {
+            round_no: 1,
+            title: "第 1 期".into(),
+            requirement: "初版".into(),
+            status: "completed".into(),
+            stage: "completed".into(),
+            requires_db: true,
+            execution_plan: String::new(),
+            sql_schema_draft: String::new(),
+            interface_spec: String::new(),
+            delivery_sql: "CREATE TABLE t1 (id INT);".into(),
+            rework_sql_patches: vec![],
+            synthesis_report: "一期完成".into(),
+            tasks: vec![r1_be],
+            contracts: vec![],
+            created_at: "2026-11-20 10:00:00".into(),
+            finished_at: "2026-11-20 11:00:00".into(),
+        };
+        super::store::upsert_round_conn(&conn, &run.id, &r1).unwrap();
+
+        // 1. 原地返工第 2 期：保留第 2 期活跃会话，同时清扫第 1 期残留旧会话
+        let rework_out = schedule_revision_conn(
+            &mut conn,
+            &run.id,
+            &[RevisionTaskTarget {
+                task_id: "t_sql".into(),
+                note: "给 DDL 补上 dbo. 前缀".into(),
+                images: vec![],
+                replace_images: false,
+                extra_depends_on: vec![],
+            }],
+            None,
+            None,
+            true,
+            &RevisionRoundOptions {
+                in_place_rework: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!rework_out.starting_new_round);
+        let rework_retired: Vec<&str> = rework_out
+            .retired_sessions
+            .iter()
+            .map(|r| r.session_id.as_str())
+            .collect();
+        assert_eq!(rework_retired, vec!["team_r1_t_be_r1-legacy"]);
+        let detail_rework = load_run_detail_conn(&conn, &run.id, 0).unwrap().unwrap();
+        assert_eq!(
+            detail_rework
+                .tasks
+                .iter()
+                .find(|t| t.id == "t_sql")
+                .unwrap()
+                .session_id,
+            "team_r1_t_sql_r2-hash-aaa"
+        );
+        assert_eq!(detail_rework.run.sql_session_id, "team_r1_sql_designer");
+
+        // 模拟第 2 期返工完成后开启第 3 期
+        super::store::set_run_status_conn(&conn, &run.id, "completed", Some("completed")).unwrap();
+        let (_, att) = claim_task_attempt_conn(
+            &conn,
+            "t_sql",
+            "team_r1_t_sql_r2-hash-aaa",
+            "0123456789abcdef",
+            "running",
+        )
+        .unwrap();
+        assert!(finish_task_fenced_conn(
+            &conn,
+            "t_sql",
+            &att,
+            "completed",
+            "已补 dbo",
+            None,
+            "passed",
+            "ok",
+            0,
+            &[],
+            &[],
+        )
+        .unwrap());
+
+        // 2. 开启第 3 期：清空所有任务 session_id 与 sql_session_id，返回所有第 2 期及旧 SQL 设计会话待删除
+        let r3_out = schedule_revision_conn(
+            &mut conn,
+            &run.id,
+            &[RevisionTaskTarget {
+                task_id: "t_be".into(),
+                note: "三期新增统计导出".into(),
+                images: vec![],
+                replace_images: false,
+                extra_depends_on: vec![],
+            }],
+            None,
+            None,
+            true,
+            &RevisionRoundOptions {
+                in_place_rework: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(r3_out.starting_new_round);
+        assert_eq!(r3_out.next_round_no, 3);
+        let r3_retired: Vec<&str> = r3_out
+            .retired_sessions
+            .iter()
+            .map(|r| r.session_id.as_str())
+            .collect();
+        assert_eq!(
+            r3_retired,
+            vec![
+                "team_r1_sql_designer",
+                "team_r1_t_be_r2-hash-bbb",
+                "team_r1_t_sql_r2-hash-aaa",
+            ]
+        );
+        let run_r3 = load_run_conn(&conn, &run.id).unwrap().unwrap();
+        assert!(run_r3.sql_session_id.is_empty());
+        assert_eq!(run_r3.current_round_no, 3);
+        let r2_snap = load_round_conn(&conn, &run.id, 2).unwrap().unwrap();
+        assert!(r2_snap.tasks.iter().all(|t| t.session_id.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn sql_readonly_delivery_blocks_write_and_run_command_but_allows_publish_contract() {
+        use std::sync::Arc;
+        use zap_capabilities::tools::WriteFileTool;
+        use zap_kernel::middleware::ToolMiddleware;
+        use zap_kernel::request::RequestCtx;
+        use zap_kernel::tool::{Tool, ToolCall};
+
+        use super::tools::{
+            apply_session_team_tools, register_team_session_ctx, unregister_team_session_ctx,
+            ActiveTeamSessionCtx, TeamPublishContractTool, TeamToolAccessMiddleware,
+            TeamToolAccessMode,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = zap_config::config::Config::default();
+        let sid_sql = format!("test-sql-panel-{}", uuid::Uuid::new_v4().simple());
+        register_team_session_ctx(
+            &sid_sql,
+            ActiveTeamSessionCtx {
+                run_id: "r1".into(),
+                task_id: "t-sql".into(),
+                domain: "sql".into(),
+                actor_label: "SQL".into(),
+                provider_name: String::new(),
+                access_mode: TeamToolAccessMode::SqlReadOnlyDelivery,
+            },
+        );
+        let mut rt_sql =
+            zap_coding::CodingRuntimeConfig::from_config(&cfg, tmp.path(), None, None, true, false);
+        apply_session_team_tools(&mut rt_sql, Some(&sid_sql));
+        unregister_team_session_ctx(&sid_sql);
+
+        let allow = rt_sql
+            .tool_allowlist
+            .as_ref()
+            .expect("SqlReadOnlyDelivery allowlist set");
+        assert!(allow.iter().any(|t| t == "read"));
+        assert!(allow.iter().any(|t| t == "team_ask_peer"));
+        assert!(allow.iter().any(|t| t == "team_publish_contract"));
+        assert!(!allow.iter().any(|t| t == "write"));
+        assert!(!allow.iter().any(|t| t == "edit"));
+        assert!(!allow.iter().any(|t| t == "run_command"));
+        assert!(rt_sql
+            .extra_tools
+            .iter()
+            .any(|t| t.name() == "team_publish_contract"));
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let req_ctx = RequestCtx::new(tx, None);
+        let mw = TeamToolAccessMiddleware::new(TeamToolAccessMode::SqlReadOnlyDelivery);
+        let write_tool: Arc<dyn Tool> = Arc::new(WriteFileTool);
+        let mut write_call = ToolCall {
+            id: "c_sql_write".into(),
+            name: "write".into(),
+            arguments: r#"{"path":"ddl/00.sql","content":"CREATE TABLE t(id INT);"}"#.into(),
+        };
+        let deny = mw.before(&mut write_call, &write_tool, &req_ctx).await;
+        assert!(deny.is_deny());
+        assert!(deny
+            .deny_reason()
+            .is_some_and(|r| r.contains("panel-only") && r.contains("sql_script")));
+
+        let publish_tool: Arc<dyn Tool> =
+            Arc::new(TeamPublishContractTool::new("sid-preview".into()));
+        let mut pub_call = ToolCall {
+            id: "c_sql_pub".into(),
+            name: "team_publish_contract".into(),
+            arguments: r#"{"title":"DDL","schema_or_api":"dbo.Sys_Report","sql_script":"CREATE TABLE dbo.Sys_Report (GUID VARCHAR(36));"}"#.into(),
+        };
+        let proceed = mw.before(&mut pub_call, &publish_tool, &req_ctx).await;
+        assert!(!proceed.is_deny());
+    }
+
+    #[test]
+    fn extract_round_delivery_sql_prefers_untruncated_delivered_sql_and_rejects_markdown_contract()
+    {
+        // 构造超过 MAX_CONTRACT_CHARS(3600) 的完整可执行 SQL（包含 T-SQL 注释与多行拼接）
+        let mut big_sql = String::from(
+            "-- ============================================================\n\
+             -- 全新空库纯净建表脚本 (Microsoft SQL Server)\n\
+             -- ============================================================\n\
+             CREATE TABLE dbo.Sys_Report (\n\
+                 GUID VARCHAR(36) NOT NULL PRIMARY KEY,\n\
+                 ReportName NVARCHAR(100) NOT NULL\n\
+             );\n",
+        );
+        for i in 0..80 {
+            big_sql.push_str(&format!(
+                "INSERT INTO dbo.Sys_Report (GUID, ReportName) VALUES ('00000000-0000-0000-0000-{i:012}', N'报表_{i}'\n + N'_明细');\n"
+            ));
+        }
+        assert!(big_sql.chars().count() > super::types::MAX_CONTRACT_CHARS);
+
+        let mut sql_task = dummy_task("t_sql", "sql", vec![]);
+        sql_task.delivered_sql = big_sql.clone();
+
+        // 模拟实际线上第 3 期出现过的 Markdown 契约文档（带 ## 标题、REST 路由与 ...[truncated]...）
+        let md_contract = TeamContract {
+            id: "ctr_sql_1".into(),
+            run_id: "r1".into(),
+            from_task_id: "t_sql".into(),
+            domain: "sql".into(),
+            title: "报表中心表结构与接口契约".into(),
+            schema_or_api: "## 二、数据库表结构契约（SQL Server，`dbo` 架构）\n\n\
+                ### 2.1 `dbo.Sys_Report`（报表目录与 SQL 配置主表）\n\
+                - 既有核心列：`GUID VARCHAR(36) PK`\n\
+                ...[truncated]...\n\
+                ---\n\n\
+                ## 三、固定常量标准 UUID 与 REST 接口规范（保持不变）\n\n\
+                - **REST 路由**：\n\
+                  - `GET /api/report/tree?keyword=&includeDisabled=false`"
+                .into(),
+            notes: String::new(),
+            created_at: "2026-11-30 10:00:00".into(),
+        };
+
+        let out =
+            super::runner::extract_round_delivery_sql("", &[md_contract.clone()], &[&sql_task]);
+        assert!(out.contains("CREATE TABLE dbo.Sys_Report"));
+        assert!(out.contains("00000000-0000-0000-0000-000000000079"));
+        assert!(!out.contains("## 二、数据库表结构契约"));
+        assert!(!out.contains("REST 接口规范"));
+        assert!(!out.contains("...[truncated]..."));
+
+        // 即使 SQL 任务尚无 delivered_sql，也不允许把纯 Markdown 契约文档塞进 delivery_sql
+        let empty_sql_task = dummy_task("t_sql", "sql", vec![]);
+        let out_no_sql =
+            super::runner::extract_round_delivery_sql("", &[md_contract], &[&empty_sql_task]);
+        assert!(out_no_sql.trim().is_empty());
+    }
+
+    #[test]
+    fn delivered_sql_persists_untruncated_and_resets_on_new_round() {
+        use super::store::*;
+        let mut conn = setup_mem_team_db();
+        let run = persistence_run();
+        let mut t_sql = dummy_task("t_sql", "sql", vec![]);
+        t_sql.run_id = run.id.clone();
+        t_sql.status = "completed".into();
+        create_run_with_tasks_conn(&mut conn, &run, &[t_sql]).unwrap();
+
+        let long_sql = format!(
+            "CREATE TABLE dbo.Sys_Big (ID INT PRIMARY KEY);\n{}",
+            (0..90)
+                .map(|i| format!("INSERT INTO dbo.Sys_Big (ID) VALUES ({i}); -- row_{i}\n"))
+                .collect::<String>()
+        );
+        assert!(long_sql.chars().count() > super::types::MAX_CONTRACT_CHARS);
+        update_task_delivered_sql_conn(&conn, "t_sql", &long_sql).unwrap();
+
+        let loaded = load_task_conn(&conn, "t_sql").unwrap().unwrap();
+        assert_eq!(loaded.delivered_sql.trim(), long_sql.trim());
+
+        // 原地返工保留 delivered_sql，开启新一期则清空 delivered_sql 防止跨期串味
+        schedule_revision_conn(
+            &mut conn,
+            &run.id,
+            &[RevisionTaskTarget {
+                task_id: "t_sql".into(),
+                note: "原地补索引".into(),
+                images: vec![],
+                replace_images: false,
+                extra_depends_on: vec![],
+            }],
+            None,
+            None,
+            true,
+            &RevisionRoundOptions {
+                in_place_rework: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            load_task_conn(&conn, "t_sql")
+                .unwrap()
+                .unwrap()
+                .delivered_sql
+                .trim(),
+            long_sql.trim()
+        );
+
+        let (_, att) = claim_task_attempt_conn(&conn, "t_sql", "s1", "h1", "running").unwrap();
+        finish_task_fenced_conn(
+            &conn,
+            "t_sql",
+            &att,
+            "completed",
+            "ok",
+            None,
+            "passed",
+            "ok",
+            0,
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        schedule_revision_conn(
+            &mut conn,
+            &run.id,
+            &[RevisionTaskTarget {
+                task_id: "t_sql".into(),
+                note: "新一期改表".into(),
+                images: vec![],
+                replace_images: false,
+                extra_depends_on: vec![],
+            }],
+            None,
+            None,
+            true,
+            &RevisionRoundOptions {
+                in_place_rework: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(load_task_conn(&conn, "t_sql")
+            .unwrap()
+            .unwrap()
+            .delivered_sql
+            .is_empty());
+    }
+
+    #[test]
+    fn revision_turn_never_falls_back_to_goal_images_and_clears_stale_images() {
+        use super::runner::resolve_worker_turn_images;
+        use super::store::load_task_conn;
+        use rusqlite::params;
+
+        let mut conn = setup_mem_team_db();
+        let mut run = persistence_run();
+        run.status = "completed".into();
+        run.stage = "completed".into();
+        run.current_round_no = 2;
+        run.goal_images = vec![TeamImage {
+            media_type: "image/png".into(),
+            data: "ROUND1_GOAL_IMG".into(),
+        }];
+
+        let mut sql_task = dummy_task("t_sql", "sql", vec![]);
+        sql_task.status = "completed".into();
+        sql_task.attempt = 2;
+        sql_task.images = vec![TeamImage {
+            media_type: "image/png".into(),
+            data: "OLD_ERROR_IMG".into(),
+        }];
+
+        // Initial run without task.images still falls back to run.goal_images
+        let mut initial_task = sql_task.clone();
+        initial_task.images.clear();
+        initial_task.revision_note.clear();
+        assert_eq!(resolve_worker_turn_images(&initial_task, &run).len(), 1);
+        assert_eq!(
+            resolve_worker_turn_images(&initial_task, &run)[0].data,
+            "ROUND1_GOAL_IMG"
+        );
+
+        // Revision run without task.images must NOT fall back to stale Round-1 run.goal_images
+        let mut rev_no_img = initial_task.clone();
+        rev_no_img.revision_note = "修复 05.工资 口径".into();
+        assert!(resolve_worker_turn_images(&rev_no_img, &run).is_empty());
+
+        // Revision run with explicit task.images sends ONLY task.images
+        let mut rev_with_img = rev_no_img.clone();
+        rev_with_img.images = vec![TeamImage {
+            media_type: "image/png".into(),
+            data: "NEW_WAGE_IMG".into(),
+        }];
+        assert_eq!(resolve_worker_turn_images(&rev_with_img, &run).len(), 1);
+        assert_eq!(
+            resolve_worker_turn_images(&rev_with_img, &run)[0].data,
+            "NEW_WAGE_IMG"
+        );
+
+        // In-place rework with replace_images=true & empty images clears stale task.images
+        create_run_with_tasks_conn(&mut conn, &run, &[sql_task]).unwrap();
+        schedule_revision_conn(
+            &mut conn,
+            &run.id,
+            &[RevisionTaskTarget {
+                task_id: "t_sql".into(),
+                note: "原地返工且未附图".into(),
+                images: vec![],
+                replace_images: true,
+                extra_depends_on: vec![],
+            }],
+            None,
+            None,
+            true,
+            &RevisionRoundOptions {
+                in_place_rework: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(load_task_conn(&conn, "t_sql")
+            .unwrap()
+            .unwrap()
+            .images
+            .is_empty());
+
+        // Put an image back, complete, then start a new round with replace_images=false & empty images -> must clear stale image
+        schedule_revision_conn(
+            &mut conn,
+            &run.id,
+            &[RevisionTaskTarget {
+                task_id: "t_sql".into(),
+                note: "带旧报错图".into(),
+                images: vec![TeamImage {
+                    media_type: "image/png".into(),
+                    data: "STALE_R2_IMG".into(),
+                }],
+                replace_images: true,
+                extra_depends_on: vec![],
+            }],
+            None,
+            None,
+            false,
+            &RevisionRoundOptions {
+                in_place_rework: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, att) = claim_task_attempt_conn(&conn, "t_sql", "s2", "h2", "running").unwrap();
+        finish_task_fenced_conn(
+            &conn,
+            "t_sql",
+            &att,
+            "completed",
+            "ok",
+            None,
+            "passed",
+            "ok",
+            0,
+            &[],
+            &[],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE team_runs SET status = 'completed', stage = 'completed' WHERE id = ?1",
+            params![run.id],
+        )
+        .unwrap();
+
+        schedule_revision_conn(
+            &mut conn,
+            &run.id,
+            &[RevisionTaskTarget {
+                task_id: "t_sql".into(),
+                note: "第 3 期新需求无图".into(),
+                images: vec![],
+                replace_images: false,
+                extra_depends_on: vec![],
+            }],
+            None,
+            None,
+            true,
+            &RevisionRoundOptions {
+                in_place_rework: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(load_task_conn(&conn, "t_sql")
+            .unwrap()
+            .unwrap()
+            .images
+            .is_empty());
+    }
+
+    #[test]
+    fn same_round_targeted_revision_with_fresh_sessions_rotates_only_selected_targets() {
+        use super::store::load_task_conn;
+
+        let mut conn = setup_mem_team_db();
+        let mut run = persistence_run();
+        run.status = "failed".into();
+        run.stage = "executing".into();
+        run.current_round_no = 3;
+
+        let mut sql_task = dummy_task("t_sql", "sql", vec![]);
+        sql_task.status = "failed".into();
+        sql_task.session_id = "team_r1_t_sql_r3-hash-111".into();
+        sql_task.project_hash = "1111111111111111".into();
+        sql_task.attempt = 2;
+
+        let mut be = dummy_task("t_be", "backend", vec!["t_sql".into()]);
+        be.status = "completed".into();
+        be.session_id = "team_r1_t_be_r3-hash-222".into();
+        be.project_hash = "2222222222222222".into();
+        be.attempt = 2;
+
+        create_run_with_tasks_conn(&mut conn, &run, &[sql_task, be]).unwrap();
+
+        let out = schedule_revision_conn(
+            &mut conn,
+            &run.id,
+            &[RevisionTaskTarget {
+                task_id: "t_sql".into(),
+                note: "重开干净会话重新生成增量脚本".into(),
+                images: vec![],
+                replace_images: true,
+                extra_depends_on: vec![],
+            }],
+            None,
+            None,
+            true,
+            &RevisionRoundOptions {
+                in_place_rework: false,
+                fresh_sessions: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(!out.starting_new_round);
+        assert_eq!(out.next_round_no, 3);
+        let retired: Vec<&str> = out
+            .retired_sessions
+            .iter()
+            .map(|r| r.session_id.as_str())
+            .collect();
+        assert_eq!(retired, vec!["team_r1_t_sql_r3-hash-111"]);
+        // 选中目标已清空旧会话以便新开独立对话，未选成员保持原会话不变
+        assert!(load_task_conn(&conn, "t_sql")
+            .unwrap()
+            .unwrap()
+            .session_id
+            .is_empty());
+        assert_eq!(
+            load_task_conn(&conn, "t_be").unwrap().unwrap().session_id,
+            "team_r1_t_be_r3-hash-222"
+        );
+    }
+
+    #[test]
+    fn new_round_with_atomic_new_tasks_seals_previous_round_increments_round_and_rotates_sessions()
+    {
+        use super::store::{load_round_conn, load_run_conn, load_task_conn};
+
+        let mut conn = setup_mem_team_db();
+        let mut run = persistence_run();
+        run.status = "completed".into();
+        run.stage = "completed".into();
+        run.current_round_no = 2;
+
+        let mut be = dummy_task("t_be", "backend", vec![]);
+        be.status = "completed".into();
+        be.session_id = "team_r1_t_be_r2-hash-aaa".into();
+        be.project_hash = "aaaaaaaaaaaaaaaa".into();
+        be.attempt = 2;
+
+        let mut fe = dummy_task("t_fe", "frontend", vec!["t_be".into()]);
+        fe.status = "completed".into();
+        fe.session_id = "team_r1_t_fe_r2-hash-bbb".into();
+        fe.project_hash = "bbbbbbbbbbbbbbbb".into();
+        fe.attempt = 2;
+
+        create_run_with_tasks_conn(&mut conn, &run, &[be, fe]).unwrap();
+
+        let mut new_sql = dummy_task("tsk-new-sql-r3", "sql", vec![]);
+        new_sql.project_name = "SQL增量脚本".into();
+
+        let out = schedule_revision_conn(
+            &mut conn,
+            &run.id,
+            &[
+                RevisionTaskTarget {
+                    task_id: "tsk-new-sql-r3".into(),
+                    note: "第 3 期新增报表字段 DDL".into(),
+                    images: vec![],
+                    replace_images: true,
+                    extra_depends_on: vec![],
+                },
+                RevisionTaskTarget {
+                    task_id: "t_be".into(),
+                    note: "第 3 期后端对接新字段".into(),
+                    images: vec![],
+                    replace_images: true,
+                    extra_depends_on: vec!["tsk-new-sql-r3".into()],
+                },
+            ],
+            None,
+            None,
+            true,
+            &RevisionRoundOptions {
+                round_title: Some("第 3 期 · 追加需求".into()),
+                round_requirement: Some("增加报表字段与后端统计".into()),
+                in_place_rework: false,
+                fresh_sessions: true,
+                new_tasks: vec![new_sql],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(out.starting_new_round);
+        assert_eq!(out.next_round_no, 3);
+        assert_eq!(out.created_task_ids, vec!["tsk-new-sql-r3".to_string()]);
+        let retired: Vec<&str> = out
+            .retired_sessions
+            .iter()
+            .map(|r| r.session_id.as_str())
+            .collect();
+        assert_eq!(
+            retired,
+            vec![
+                "sql-session",
+                "team_r1_t_be_r2-hash-aaa",
+                "team_r1_t_fe_r2-hash-bbb"
+            ]
+        );
+
+        let run_after = load_run_conn(&conn, &run.id).unwrap().unwrap();
+        assert_eq!(run_after.current_round_no, 3);
+        assert_eq!(run_after.status, "running");
+
+        // 第 2 期封存快照绝不能混入第 3 期新增成员，且已清空旧 session_id
+        let r2 = load_round_conn(&conn, &run.id, 2).unwrap().unwrap();
+        assert_eq!(r2.tasks.len(), 2);
+        assert!(r2
+            .tasks
+            .iter()
+            .all(|t| t.id != "tsk-new-sql-r3" && t.session_id.is_empty()));
+
+        // 所有老任务旧 session_id 已清空，新增 SQL 任务位于第 1 批，联动后端位于第 2 批
+        let sql_after = load_task_conn(&conn, "tsk-new-sql-r3").unwrap().unwrap();
+        let be_after = load_task_conn(&conn, "t_be").unwrap().unwrap();
+        let fe_after = load_task_conn(&conn, "t_fe").unwrap().unwrap();
+        assert_eq!(sql_after.wave, 1);
+        assert!(sql_after.session_id.is_empty());
+        assert_eq!(be_after.wave, 2);
+        assert!(be_after.depends_on.contains(&"tsk-new-sql-r3".to_string()));
+        assert!(be_after.session_id.is_empty());
+        assert!(fe_after.session_id.is_empty());
+    }
+
+    #[test]
+    fn round3_sql_extraction_strips_prior_round_ddl_and_blocks_legacy_touched_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "zap-teams-sql-iso-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy_file = dir.join("01_init_menu.sql");
+        std::fs::write(
+            &legacy_file,
+            "INSERT INTO dbo.Sys_Menu (GUID, MoCode) VALUES ('111', 'BBGL_View');",
+        )
+        .unwrap();
+
+        let r1_sql = r#"
+-- 1. 第 1 期建表与菜单初始化
+CREATE TABLE dbo.Report_Template (ID INT PRIMARY KEY, Code NVARCHAR(50));
+
+INSERT INTO dbo.Sys_Menu (GUID, MoCode, MoName)
+SELECT '6f29c8a4-3e15-48b2-9d74-51e6a0b3c8d2', 'BBGL_View', N'报表管理'
+WHERE NOT EXISTS (SELECT 1 FROM dbo.Sys_Menu WHERE GUID = '6f29c8a4-3e15-48b2-9d74-51e6a0b3c8d2');
+"#;
+
+        // 模拟第 3 期 SQL 成员不小心把第 1 期的 Sys_Menu 抄了一遍，外加第 3 期报表 SQL
+        let mut t_sql = dummy_task("t_sql_r3", "sql", vec![]);
+        t_sql.delivered_sql = r#"
+-- 误抄的第 1 期菜单
+INSERT INTO dbo.Sys_Menu (GUID, MoCode, MoName)
+SELECT '6f29c8a4-3e15-48b2-9d74-51e6a0b3c8d2', 'BBGL_View', N'报表管理'
+WHERE NOT EXISTS (SELECT 1 FROM dbo.Sys_Menu WHERE GUID = '6f29c8a4-3e15-48b2-9d74-51e6a0b3c8d2');
+
+-- 第 3 期新增报表 SQL
+INSERT INTO dbo.Report_Template (ID, Code) VALUES (411, N'0411.员工名单');
+INSERT INTO dbo.Report_Template (ID, Code) VALUES (501, N'0501.工资报表');
+"#
+        .to_string();
+
+        // 老成员参与第 3 期但本期没写文件（round_touched_files 为空，touched_files 残留第 1 期 .sql 文件）
+        let mut t_legacy = dummy_task("t_be_old", "backend", vec![]);
+        t_legacy.working_dir = dir.to_string_lossy().to_string();
+        t_legacy.touched_files = vec!["01_init_menu.sql".to_string()];
+        t_legacy.round_touched_files = vec![];
+
+        let out = super::runner::extract_round_delivery_sql_scoped(
+            "",
+            &[],
+            &[&t_sql, &t_legacy],
+            false,
+            &[r1_sql],
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            !out.contains("BBGL_View"),
+            "第 3 期可上线 SQL 绝不能混入第 1 期的 Sys_Menu 或历史 .sql 文件: {out}"
+        );
+        assert!(out.contains("0411.员工名单"));
+        assert!(out.contains("0501.工资报表"));
+    }
+
+    #[test]
+    fn rework_sql_dual_block_and_auto_diff_extraction_and_prompt_isolation() {
+        let baseline_r3 = r#"
+-- 报表 0411
+INSERT INTO dbo.Report_Template (ID, Code, Name) VALUES (411, '0411', N'员工名单旧名');
+
+-- 报表 0501
+INSERT INTO dbo.Report_Template (ID, Code, Name) VALUES (501, '0501', N'工资报表');
+"#;
+
+        // 1. 显式双块 ```sql:fix``` + ```sql:full```
+        let dual_reply = r#"
+已修复 0411 报表名称：
+
+```sql:fix
+-- 修复 0411 报表名称
+INSERT INTO dbo.Report_Template (ID, Code, Name) VALUES (411, '0411', N'0411.员工名单');
+```
+
+```sql:full
+-- 报表 0411（已修正）
+INSERT INTO dbo.Report_Template (ID, Code, Name) VALUES (411, '0411', N'0411.员工名单');
+
+-- 报表 0501（保持不变）
+INSERT INTO dbo.Report_Template (ID, Code, Name) VALUES (501, '0501', N'工资报表');
+```
+"#;
+        let parts = super::runner::extract_sql_delivery_parts(dual_reply, baseline_r3, true);
+        assert!(parts.patch_sql.contains("0411.员工名单"));
+        assert!(!parts.patch_sql.contains("0501"));
+        assert!(parts.full_sql.contains("0411.员工名单"));
+        assert!(parts.full_sql.contains("0501"));
+
+        // 2. 单块输出时，自动语句级 Diff 提取变更 SQL 作为 patch_sql
+        let single_reply = r#"
+```sql
+INSERT INTO dbo.Report_Template (ID, Code, Name) VALUES (411, '0411', N'0411.员工名单');
+INSERT INTO dbo.Report_Template (ID, Code, Name) VALUES (501, '0501', N'工资报表');
+```
+"#;
+        let auto_diff = super::runner::extract_sql_delivery_parts(single_reply, baseline_r3, true);
+        assert!(auto_diff.patch_sql.contains("0411.员工名单"));
+        assert!(
+            !auto_diff.patch_sql.contains("0501"),
+            "未改动的 0501 语句不应出现在返工问题补丁中: {}",
+            auto_diff.patch_sql
+        );
+        assert!(auto_diff.full_sql.contains("0501"));
+
+        // 3. 仅给 ```sql:fix``` 时，不覆写丢失原完整 SQL
+        let fix_only =
+            "```sql:fix\nUPDATE dbo.Report_Template SET Name = N'新名' WHERE ID = 411;\n```";
+        let only_parts = super::runner::extract_sql_delivery_parts(fix_only, baseline_r3, true);
+        assert!(only_parts.patch_sql.contains("WHERE ID = 411"));
+        assert!(only_parts.full_sql.is_empty());
+
+        // 4. 第 3 期 SQL 成员无论 compact 开/关都不应被灌入第 1 期建表草案
+        let mut run = persistence_run();
+        run.current_round_no = 3;
+        run.sql_schema_draft = "CREATE TABLE dbo.Phase1_Table (ID INT);".into();
+        let mut t_sql = dummy_task("t_sql", "sql", vec![]);
+        t_sql.revision_note = "修复 0411 报表名称".into();
+        t_sql.delivered_sql = baseline_r3.into();
+        let (sql_sec_non_compact, _, _, dom_sec, ctr_sec) =
+            super::prompts::build_worker_sections(&run, &t_sql, false, &[], &[], false);
+        assert!(!sql_sec_non_compact.contains("Phase1_Table"));
+        assert!(sql_sec_non_compact.contains("Current Round 3 Baseline SQL"));
+        assert!(dom_sec.contains("Round 3 Incremental Isolation"));
+        assert!(ctr_sec.contains("sql:fix") && ctr_sec.contains("sql:full"));
+    }
+
+    #[test]
+    fn round_duration_secs_tracks_active_time_across_rework_and_resets_on_new_round() {
+        use super::store::{load_round_conn, load_task_conn};
+        let mut conn = setup_mem_team_db();
+        let mut run = persistence_run();
+        run.status = "running".into();
+        run.current_round_no = 3;
+        let mut fe = dummy_task("t_fe", "frontend", vec![]);
+        fe.status = "pending".into();
+        create_run_with_tasks_conn(&mut conn, &run, &[fe]).unwrap();
+
+        // 第 3 期首次运行：模拟 5 分钟活跃执行（通过手动回拨 active_started_at 5 分钟前测试结算）
+        let (_, att1) = claim_task_attempt_conn(&conn, "t_fe", "sid1", "h1", "running").unwrap();
+        let five_min_ago = (chrono::Local::now() - chrono::Duration::seconds(300))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        conn.execute(
+            "UPDATE team_tasks SET started_at = ?1, active_started_at = ?1 WHERE id = 't_fe'",
+            rusqlite::params![five_min_ago],
+        )
+        .unwrap();
+        finish_task_fenced_conn(
+            &conn,
+            "t_fe",
+            &att1,
+            "completed",
+            "ok",
+            None,
+            "passed",
+            "ok",
+            0,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let after_first = load_task_conn(&conn, "t_fe").unwrap().unwrap();
+        assert!(
+            (298..=310).contains(&after_first.round_duration_secs),
+            "首次完成应结算 ~300 秒，实际={}",
+            after_first.round_duration_secs
+        );
+        assert!(after_first.active_started_at.is_empty());
+
+        // 标记第 3 期完成，并模拟隔夜后发起第 3 期原地返工：保留本期累计 300 秒，绝不计入隔夜空闲
+        conn.execute(
+            "UPDATE team_runs SET status = 'completed' WHERE id = 'r1'",
+            [],
+        )
+        .unwrap();
+        schedule_revision_conn(
+            &mut conn,
+            "r1",
+            &[RevisionTaskTarget {
+                task_id: "t_fe".into(),
+                note: "第 3 期返工微调".into(),
+                images: vec![],
+                replace_images: false,
+                extra_depends_on: vec![],
+            }],
+            None,
+            None,
+            true,
+            &RevisionRoundOptions {
+                in_place_rework: true,
+                fresh_sessions: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after_rework_sched = load_task_conn(&conn, "t_fe").unwrap().unwrap();
+        assert_eq!(
+            after_rework_sched.round_duration_secs,
+            after_first.round_duration_secs
+        );
+        assert!(after_rework_sched.active_started_at.is_empty());
+        assert!(after_rework_sched.finished_at.is_empty());
+
+        // 返工执行 120 秒完成：累计应约 420 秒
+        let (_, att2) = claim_task_attempt_conn(&conn, "t_fe", "sid1", "h1", "running").unwrap();
+        let two_min_ago = (chrono::Local::now() - chrono::Duration::seconds(120))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        conn.execute(
+            "UPDATE team_tasks SET active_started_at = ?1 WHERE id = 't_fe'",
+            rusqlite::params![two_min_ago],
+        )
+        .unwrap();
+        finish_task_fenced_conn(
+            &conn,
+            "t_fe",
+            &att2,
+            "completed",
+            "ok2",
+            None,
+            "passed",
+            "ok2",
+            0,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let after_rework_done = load_task_conn(&conn, "t_fe").unwrap().unwrap();
+        assert!(
+            (418..=435).contains(&after_rework_done.round_duration_secs),
+            "返工完成后应精准累计两段实际耗时 ~420 秒，实际={}",
+            after_rework_done.round_duration_secs
+        );
+
+        // 发起第 4 期：封存第 3 期快照耗时，并将第 4 期参与成员耗时归零、清空第 3 期 started_at
+        conn.execute(
+            "UPDATE team_runs SET status = 'completed' WHERE id = 'r1'",
+            [],
+        )
+        .unwrap();
+        schedule_revision_conn(
+            &mut conn,
+            "r1",
+            &[RevisionTaskTarget {
+                task_id: "t_fe".into(),
+                note: "第 4 期全新功能".into(),
+                images: vec![],
+                replace_images: false,
+                extra_depends_on: vec![],
+            }],
+            None,
+            None,
+            true,
+            &RevisionRoundOptions {
+                in_place_rework: false,
+                fresh_sessions: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r3_snap = load_round_conn(&conn, "r1", 3).unwrap().unwrap();
+        let r3_fe = r3_snap.tasks.iter().find(|t| t.id == "t_fe").unwrap();
+        assert!((418..=435).contains(&r3_fe.duration_secs));
+
+        let r4_fe = load_task_conn(&conn, "t_fe").unwrap().unwrap();
+        assert_eq!(r4_fe.round_duration_secs, 0);
+        assert!(r4_fe.started_at.is_empty());
+        assert!(r4_fe.finished_at.is_empty());
+        assert!(r4_fe.active_started_at.is_empty());
+    }
+
+    #[test]
+    fn bound_projects_persist_across_creation_and_merge_on_append_and_revision() {
+        let mut conn = setup_mem_team_db();
+        let mut run = persistence_run();
+        run.id = "r_bp".to_string();
+        run.bound_projects = vec![
+            super::types::TeamProjectPreset {
+                id: "p1".into(),
+                name: "JAVA".into(),
+                domain: "backend".into(),
+                working_dir: "D:/work/JAVA".into(),
+                agent_id: "backend_dabai".into(),
+                avatar_id: String::new(),
+                model: String::new(),
+                notes: String::new(),
+                sort_order: 0,
+                updated_at: String::new(),
+            },
+            super::types::TeamProjectPreset {
+                id: "p2".into(),
+                name: "report-web".into(),
+                domain: "frontend".into(),
+                working_dir: "D:/work/report-web".into(),
+                agent_id: "none".into(),
+                avatar_id: String::new(),
+                model: String::new(),
+                notes: String::new(),
+                sort_order: 1,
+                updated_at: String::new(),
+            },
+        ];
+        // 第 1 期只创建后端任务，前端项目未出场但仍须永久保留在 run.bound_projects 中
+        let mut be = dummy_task("t_be", "backend", vec![]);
+        be.run_id = "r_bp".into();
+        be.working_dir = "D:/work/JAVA".into();
+        be.project_name = "JAVA".into();
+        create_run_with_tasks_conn(&mut conn, &run, &[be]).unwrap();
+
+        let loaded = load_run_conn(&conn, "r_bp").unwrap().unwrap();
+        assert_eq!(loaded.bound_projects.len(), 2);
+        assert!(loaded
+            .bound_projects
+            .iter()
+            .any(|p| p.working_dir == "D:/work/report-web"));
+
+        // 后续追加移动端新成员时，原有绑定项目不丢失且新目录自动并入
+        let mut mob = dummy_task("t_mob", "mobile", vec![]);
+        mob.run_id = "r_bp".into();
+        mob.working_dir = "D:/work/uniapp".into();
+        mob.project_name = "uniapp".into();
+        append_tasks_to_run_conn(&mut conn, "r_bp", &[mob], None, None).unwrap();
+
+        let after_append = load_run_conn(&conn, "r_bp").unwrap().unwrap();
+        assert_eq!(after_append.bound_projects.len(), 3);
+        assert!(after_append
+            .bound_projects
+            .iter()
+            .any(|p| p.working_dir == "D:/work/JAVA"));
+        assert!(after_append
+            .bound_projects
+            .iter()
+            .any(|p| p.working_dir == "D:/work/report-web"));
+        assert!(after_append
+            .bound_projects
+            .iter()
+            .any(|p| p.working_dir == "D:/work/uniapp"));
+    }
+
+    #[test]
+    fn concurrent_contract_drift_sync_skips_readonly_uninvolved_round2_and_dedups_retries() {
+        use super::runner::schedule_concurrent_contract_sync_conn;
+        use super::store::load_tasks_for_run_conn;
+        use std::collections::HashSet;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "zap_drift_sync_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fe_file = tmp.join("NoticeList.vue");
+        std::fs::write(&fe_file, "fetch('/api/notice/list')").unwrap();
+        let wd = tmp.to_string_lossy().replace('\\', "/");
+
+        let mut conn = setup_mem_team_db();
+        let mut run = persistence_run();
+        run.id = "r_drift".into();
+        run.mode = "pipeline".into();
+        run.current_round_no = 1;
+        run.interface_spec = "GET /api/notice/list".into();
+
+        // 1. 纯只读梳理前端（touched_files 和 round_touched_files 均为空）：即使后端发布了新路径也不得误触发漂移唤醒
+        let mut be = dummy_task("t_be", "backend", vec![]);
+        be.run_id = "r_drift".into();
+        be.status = "completed".into();
+        be.working_dir = wd.clone();
+
+        let mut fe_readonly = dummy_task("t_fe_ro", "frontend", vec![]);
+        fe_readonly.run_id = "r_drift".into();
+        fe_readonly.status = "completed".into();
+        fe_readonly.working_dir = wd.clone();
+
+        let mut fe_coding = dummy_task("t_fe_code", "frontend", vec![]);
+        fe_coding.run_id = "r_drift".into();
+        fe_coding.status = "completed".into();
+        fe_coding.working_dir = wd.clone();
+        fe_coding.touched_files = vec!["NoticeList.vue".into()];
+        fe_coding.round_touched_files = vec!["NoticeList.vue".into()];
+
+        create_run_with_tasks_conn(
+            &mut conn,
+            &run,
+            &[be.clone(), fe_readonly.clone(), fe_coding.clone()],
+        )
+        .unwrap();
+
+        upsert_contract_conn(
+            &conn,
+            "r_drift",
+            "t_be",
+            "backend",
+            "后端实际落地接口",
+            "POST /api/v2/notice/export",
+            "路径调整为 /api/v2/notice/export",
+        )
+        .unwrap();
+
+        let tasks_r1 = load_tasks_for_run_conn(&conn, "r_drift").unwrap();
+        let scheduled = schedule_concurrent_contract_sync_conn(
+            &conn,
+            "r_drift",
+            &run,
+            &tasks_r1,
+            &HashSet::new(),
+        )
+        .unwrap();
+        // 仅真正改了前端代码且缺失新路径的 t_fe_code 被唤醒；只读 t_fe_ro 绝不误唤醒
+        assert_eq!(scheduled, vec!["t_fe_code".to_string()]);
+
+        // 2. 模拟 429 重试/重启后内存 already_synced 清空且 t_fe_code 重新变为 completed：
+        // 持久化 team_events 已记录该契约版本的 contract_drift_sync，不得再次重复唤醒
+        conn.execute(
+            "UPDATE team_tasks SET status = 'completed' WHERE id = 't_fe_code'",
+            [],
+        )
+        .unwrap();
+        let tasks_after_retry = load_tasks_for_run_conn(&conn, "r_drift").unwrap();
+        let scheduled_again = schedule_concurrent_contract_sync_conn(
+            &conn,
+            "r_drift",
+            &run,
+            &tasks_after_retry,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(
+            scheduled_again.is_empty(),
+            "already synced contract must not re-trigger after retry/restart"
+        );
+
+        // 3. 第 2 期单成员定向改造（仅 general 参与，前端未参与）：即使后端契约时间晚于第 1 期且前端有历史改过的文件，也不得唤醒未参与前端
+        let mut gen = dummy_task("t_gen", "general", vec![]);
+        gen.run_id = "r_drift".into();
+        gen.status = "completed".into();
+        gen.working_dir = wd.clone();
+        append_tasks_to_run_conn(&mut conn, "r_drift", &[gen], None, None).unwrap();
+        conn.execute(
+            "UPDATE team_runs SET status = 'completed', current_round_no = 1 WHERE id = 'r_drift'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE team_tasks SET status = 'completed' WHERE run_id = 'r_drift'",
+            [],
+        )
+        .unwrap();
+        schedule_revision_conn(
+            &mut conn,
+            "r_drift",
+            &[RevisionTaskTarget {
+                task_id: "t_gen".into(),
+                note: "补齐第2期总装文档".into(),
+                images: vec![],
+                replace_images: false,
+                extra_depends_on: vec![],
+            }],
+            None,
+            None,
+            true,
+            &RevisionRoundOptions {
+                round_requirement: Some("补齐第2期总装文档".into()),
+                round_title: Some("第2期文档总装".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // 模拟 t_gen 完成第 2 期，并清除第 1 期同步事件以验证纯靠期次参与隔离也能挡住未参与前端
+        conn.execute(
+            "DELETE FROM team_events WHERE run_id = 'r_drift' AND kind = 'contract_drift_sync'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE team_tasks SET status = 'completed' WHERE id = 't_gen'",
+            [],
+        )
+        .unwrap();
+        let run_r2 = load_run_conn(&conn, "r_drift").unwrap().unwrap();
+        assert_eq!(run_r2.current_round_no, 2);
+        let tasks_r2 = load_tasks_for_run_conn(&conn, "r_drift").unwrap();
+        let scheduled_r2 = schedule_concurrent_contract_sync_conn(
+            &conn,
+            "r_drift",
+            &run_r2,
+            &tasks_r2,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(
+            scheduled_r2.is_empty(),
+            "uninvolved round-1 frontends must never be woken in round-2 single-member revision"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lead_session_id_persists_in_sqlite_and_tracks_replaced_session() {
+        use super::store::*;
+        let mut conn = setup_mem_team_db();
+        let mut run = persistence_run();
+        run.id = "r_lead_sess".into();
+        run.lead_session_id = "team_lead_plan_first".into();
+        create_run_with_tasks_conn(&mut conn, &run, &[]).unwrap();
+
+        let loaded = load_run_conn(&conn, "r_lead_sess").unwrap().unwrap();
+        assert_eq!(loaded.lead_session_id, "team_lead_plan_first");
+
+        let list = list_runs_conn(&conn, 10).unwrap();
+        assert_eq!(
+            list.iter()
+                .find(|r| r.id == "r_lead_sess")
+                .unwrap()
+                .lead_session_id,
+            "team_lead_plan_first"
+        );
+
+        let (updated, prev) =
+            update_run_lead_session_conn(&conn, "r_lead_sess", "team_lead_rev_second").unwrap();
+        assert!(updated);
+        assert_eq!(prev.as_deref(), Some("team_lead_plan_first"));
+
+        let reloaded = load_run_conn(&conn, "r_lead_sess").unwrap().unwrap();
+        assert_eq!(reloaded.lead_session_id, "team_lead_rev_second");
+
+        let (missing_ok, missing_prev) =
+            update_run_lead_session_conn(&conn, "run_nonexistent", "team_lead_other").unwrap();
+        assert!(!missing_ok);
+        assert!(missing_prev.is_none());
     }
 }

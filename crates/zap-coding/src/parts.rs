@@ -290,6 +290,8 @@ pub struct CodingParts {
     /// [`assemble`], before approval). `None` when no hooks are configured — the common path
     /// adds zero overhead (no registration at all).
     pub cc_external_hooks: Option<Arc<CCExternalHooks>>,
+    extra_middlewares: Vec<Arc<dyn ToolMiddleware>>,
+    tool_allowlist: Option<Vec<String>>,
     rate_limit_source: Option<Arc<dyn RateLimitWindowSource>>,
 }
 
@@ -343,7 +345,13 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         cfg.supports_vision,
         Arc::clone(&bash_runtime),
     );
-    let todo_enabled = crate::persona::todo_switch_enabled_for(cfg.todo.enabled);
+    let allowlist_permits = |name: &str| {
+        cfg.tool_allowlist
+            .as_ref()
+            .is_none_or(|allowed| allowed.iter().any(|item| item == name))
+    };
+    let todo_enabled = crate::persona::todo_switch_enabled_for(cfg.todo.enabled)
+        && allowlist_permits(zap_capabilities::tools::TODO_TOOL_NAME);
     let todo_live = if todo_enabled {
         Some(zap_capabilities::tools::bind_todowrite(&mut registry))
     } else {
@@ -354,8 +362,9 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             .iter()
             .map(|s| s.to_string()),
     );
-    let request_user_input_enabled =
-        opts.request_user_input && crate::persona::request_user_input_switch_enabled();
+    let request_user_input_enabled = opts.request_user_input
+        && crate::persona::request_user_input_switch_enabled()
+        && allowlist_permits("request_user_input");
     if !todo_enabled {
         names.retain(|name| name != zap_capabilities::tools::TODO_TOOL_NAME);
     }
@@ -721,7 +730,8 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // the model sees which skills are installed and can trigger one on a description
     // match. `None` (no skills) makes the hook a no-op. Reconciles in place on resume.
     hooks.push(Arc::new(SkillCatalogHook::new(skill_catalog)));
-    let code_explore_mounted = names.iter().any(|n| n == "code_explore");
+    let code_explore_mounted =
+        names.iter().any(|n| n == "code_explore") && allowlist_permits("code_explore");
     let mcp_registries: Vec<_> = mcp_registry
         .iter()
         .chain(session_mcp_registry.iter())
@@ -745,7 +755,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // CRITICAL: Registered BEFORE SnapshotHook so that on turn_complete, TodoHook's
     // close_todo_board_if_complete runs first, allowing SnapshotHook to observe the converged
     // board closure and delete completed .todo sidecars during commit_native_runtime_mutation.
-    if crate::persona::todo_switch_enabled_for(cfg.todo.enabled) {
+    if todo_enabled {
         hooks.push(Arc::new(match todo_live {
             Some(live) => crate::todo::TodoHook::with_live(live),
             None => crate::todo::TodoHook::new(),
@@ -787,9 +797,11 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // date (NO context-usage gauge — pressure is handled silently by auto-compaction).
     // Appended on `turn_start` to the BOTTOM of the current real user block, so every
     // provider sees one user message instead of a synthetic-user/query pair.
-    hooks.push(Arc::new(StatusReminderHook::with_runtime_state(
-        Arc::clone(&bash_runtime),
-    )));
+    let mut status_reminder = StatusReminderHook::with_runtime_state(Arc::clone(&bash_runtime));
+    if let Some(b) = &session {
+        status_reminder = status_reminder.with_session_id(b.id.as_str());
+    }
+    hooks.push(Arc::new(status_reminder));
     hooks.push(turn_execution_policy.clone());
     hooks.push(Arc::new(zap_capabilities::session::WriteStateHook::new()));
     // Per-session code_explore wander meter: the tool middleware is registered in
@@ -895,10 +907,17 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         subagent_provider,
         primary_provider_swap: None,
         cc_external_hooks: cc_external,
+        extra_middlewares: cfg.extra_middlewares.clone(),
+        tool_allowlist: cfg.tool_allowlist.clone(),
         rate_limit_source: opts.rate_limit_source,
     };
     for tool in &cfg.extra_tools {
         parts.register_extra_tool(Arc::clone(tool));
+    }
+    if let Some(allowlist) = &parts.tool_allowlist {
+        parts
+            .tool_names
+            .retain(|name| allowlist.iter().any(|allowed| allowed == name));
     }
     Ok(parts)
 }
@@ -1125,6 +1144,7 @@ impl CodingParts {
         if !mcp_registries.is_empty() {
             let tool_registry = self.registry.clone();
             let base_names = self.tool_names.clone();
+            let tool_allowlist = self.tool_allowlist.clone();
             let mcp_tool_names = Arc::clone(&self.mcp_tool_names);
             let catalog_publisher = publisher.clone();
             let publish_lock = Arc::clone(&self.mcp_publish_lock);
@@ -1152,6 +1172,7 @@ impl CodingParts {
                         mcp_registries,
                         tool_registry,
                         base_names,
+                        tool_allowlist,
                         mcp_tool_names,
                         catalog_publisher,
                         publish_lock,
@@ -1174,6 +1195,9 @@ impl CodingParts {
             Err(poisoned) => poisoned.into_inner(),
         };
         names.extend(dynamic.iter().cloned());
+        if let Some(allowlist) = &self.tool_allowlist {
+            names.retain(|name| allowlist.iter().any(|allowed| allowed == name));
+        }
         names
     }
 
@@ -1278,6 +1302,7 @@ async fn publish_ready_mcp_tools(
     mcp_registries: Vec<Arc<McpRegistry>>,
     mut tool_registry: ToolRegistry,
     base_names: Vec<String>,
+    tool_allowlist: Option<Vec<String>>,
     mcp_tool_names: Arc<std::sync::RwLock<Vec<String>>>,
     catalog_publisher: MountedToolsPublisher,
     publish_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1323,6 +1348,9 @@ async fn publish_ready_mcp_tools(
     }
     let mut selected = base_names;
     selected.extend(discovered);
+    if let Some(allowlist) = &tool_allowlist {
+        selected.retain(|name| allowlist.iter().any(|allowed| allowed == name));
+    }
     let refs: Vec<&str> = selected.iter().map(String::as_str).collect();
     catalog_publisher.publish(&tool_registry, &refs);
 }
@@ -1569,7 +1597,12 @@ pub fn assemble(
     let mut builder = builder
         // Hard per-turn user boundary. Register before every middleware that can `Allow`
         // and bypass downstream approval gates.
-        .middleware(parts.turn_execution_policy.clone())
+        .middleware(parts.turn_execution_policy.clone());
+    // 宿主扩展的工具级访问边界同样须置于 PlanMode/WriteApproval/Approval 之前，防止下游 `Allow` 绕过。
+    for mw in &parts.extra_middlewares {
+        builder = builder.middleware(Arc::clone(mw));
+    }
+    let mut builder = builder
         // Plan-mode gate BEFORE approval: while active it blocks mutating (Risky)
         // tools outright, so there's no point prompting the user to approve a write
         // plan mode forbids. Read-only when inactive — zero cost off the plan path.
@@ -1868,7 +1901,7 @@ fn is_persona_block_3(message: &Message) -> bool {
     if message.role != Role::System {
         return false;
     }
-    message.text.starts_with("<todo_rules>")
+    message.text.starts_with("<command_execution>") || message.text.starts_with("<todo_rules>")
 }
 
 fn is_persona_block_4(message: &Message) -> bool {
@@ -2171,9 +2204,9 @@ mod tests {
         assert!(snapshot.messages[0].text.starts_with("<environment>"));
         assert!(!snapshot.messages[0].text.contains("jeikcode:model"));
         assert_eq!(snapshot.model.as_deref(), Some("deepseek-v4-flash"));
-        // Block 3 (`<todo_rules>`) is disabled, so three persona blocks precede the
-        // legacy session context: <environment>, <system_rules>, <explore_strategy>.
-        assert_eq!(snapshot.messages[3].text, "SESSION CONTEXT");
+        // Four persona blocks precede the legacy session context: <environment>,
+        // <system_rules>, <command_execution>, <explore_strategy>.
+        assert_eq!(snapshot.messages[4].text, "SESSION CONTEXT");
         assert_eq!(snapshot.cache_epoch, 1);
     }
 
@@ -2205,16 +2238,15 @@ mod tests {
         // of what other tests may have set concurrently (we hold the serial lock, so this
         // is safe — no other test in this serial group can observe the removal).
         let _rui_guard = std::env::remove_var("JEIKCODE_REQUEST_USER_INPUT");
-        let (b1, b2, _b3, b4) = crate::persona::coding_persona_blocks(
+        let (b1, b2, b3, b4) = crate::persona::coding_persona_blocks(
             "old-model",
             crate::persona::todo_switch_enabled(),
             crate::persona::request_user_input_switch_enabled(),
         );
-        // Block 3 (`<todo_rules>`) is disabled; inserting its empty string would create
-        // the empty system message that reconcile explicitly filters out.
         let mut snapshot = SessionSnapshot::new(vec![
             Message::system(b1),
             Message::system(b2),
+            Message::system(b3),
             Message::system(b4),
             Message::system("SESSION CONTEXT"),
         ]);
@@ -2233,14 +2265,14 @@ mod tests {
             .iter()
             .filter(|message| is_persona_message(message))
             .count();
-        assert_eq!(personas, 3, "Block 3 (`<todo_rules>`) is disabled");
+        assert_eq!(personas, 4, "four persona blocks must be present");
         assert!(!snapshot.messages[0].text.contains("jeikcode:model"));
         assert!(snapshot.messages[0]
             .text
             .contains(MODEL_CHANGE_CONTEXT_PREFIX));
         assert!(snapshot.messages[0].text.contains("old-model"));
         assert!(snapshot.messages[0].text.contains("deepseek-v4-flash"));
-        assert_eq!(snapshot.messages[3].text, "SESSION CONTEXT");
+        assert_eq!(snapshot.messages[4].text, "SESSION CONTEXT");
         assert_eq!(snapshot.cache_epoch, 1);
     }
 
@@ -2249,7 +2281,7 @@ mod tests {
     fn repeated_model_switch_keeps_one_current_transition_boundary() {
         zap_config::config::offline::reset_offline_verdict_for_test();
         let _rui_guard = std::env::remove_var("JEIKCODE_REQUEST_USER_INPUT");
-        let (b1, b2, _b3, b4) = crate::persona::coding_persona_blocks(
+        let (b1, b2, b3, b4) = crate::persona::coding_persona_blocks(
             "model-a",
             crate::persona::todo_switch_enabled(),
             crate::persona::request_user_input_switch_enabled(),
@@ -2257,6 +2289,7 @@ mod tests {
         let mut snapshot = SessionSnapshot::new(vec![
             Message::system(b1),
             Message::system(b2),
+            Message::system(b3),
             Message::system(b4),
             Message::user("what model are you?"),
             Message::assistant("I am model-a", vec![]),
@@ -2283,7 +2316,7 @@ mod tests {
         // is safe.
         let _rui_guard = std::env::remove_var("JEIKCODE_REQUEST_USER_INPUT");
         let cfg = agent_config("deepseek-v4-flash");
-        let (b1, b2, _b3, b4) = crate::persona::coding_persona_blocks_with_context(
+        let (b1, b2, b3, b4) = crate::persona::coding_persona_blocks_with_context(
             "deepseek-v4-flash",
             cfg.preferred_language,
             crate::persona::todo_switch_enabled(),
@@ -2294,6 +2327,7 @@ mod tests {
         let mut snapshot = SessionSnapshot::new(vec![
             Message::system(b1.clone()),
             Message::system(b2.clone()),
+            Message::system(b3.clone()),
             Message::system(b4.clone()),
             Message::system("SESSION CONTEXT"),
         ]);
@@ -2302,8 +2336,9 @@ mod tests {
 
         assert_eq!(snapshot.messages[0].text, b1);
         assert_eq!(snapshot.messages[1].text, b2);
-        assert_eq!(snapshot.messages[2].text, b4);
-        assert_eq!(snapshot.messages[3].text, "SESSION CONTEXT");
+        assert_eq!(snapshot.messages[2].text, b3);
+        assert_eq!(snapshot.messages[3].text, b4);
+        assert_eq!(snapshot.messages[4].text, "SESSION CONTEXT");
         assert_eq!(snapshot.cache_epoch, 0);
     }
 
@@ -3503,6 +3538,149 @@ mod tests {
         assert!(
             read_result.content.contains("1→Line 1: dummy text"),
             "read content must include line numbers"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_allowlist_and_extra_middlewares_return_error_result_without_bypass() {
+        use futures::stream::{self, BoxStream};
+        use futures::StreamExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zap_kernel::event::{AgentCommand, AgentEvent, StopReason};
+        use zap_kernel::message::{Message, Role};
+        use zap_kernel::middleware::{BeforeOutcome, ToolMiddleware};
+        use zap_kernel::provider::{ChatOptions, LlmProvider};
+        use zap_kernel::request::RequestCtx;
+        use zap_kernel::stream::{ProviderError, StreamEvent};
+        use zap_kernel::tool::{Tool, ToolCall, ToolDef};
+
+        struct DenyWriteMiddleware;
+
+        #[async_trait::async_trait]
+        impl ToolMiddleware for DenyWriteMiddleware {
+            async fn before(
+                &self,
+                call: &mut ToolCall,
+                tool: &Arc<dyn Tool>,
+                _rt: &RequestCtx,
+            ) -> BeforeOutcome {
+                if tool.name() == "write" {
+                    BeforeOutcome::deny(format!(
+                        "write tool `{}` blocked by host middleware",
+                        call.name
+                    ))
+                } else {
+                    BeforeOutcome::Proceed
+                }
+            }
+        }
+
+        struct ScriptedProvider {
+            round: AtomicUsize,
+            saw_error_result: Arc<std::sync::Mutex<Option<(String, bool)>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for ScriptedProvider {
+            fn model_name(&self) -> &str {
+                "scripted"
+            }
+
+            async fn chat_stream(
+                &self,
+                messages: &[Message],
+                _tools: &[ToolDef],
+                _options: &ChatOptions,
+            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+                let r = self.round.fetch_add(1, Ordering::SeqCst);
+                if r == 0 {
+                    Ok(stream::iter(vec![
+                        StreamEvent::ToolCall(ToolCall {
+                            id: "call_write_1".into(),
+                            name: "write".into(),
+                            arguments: r#"{"path":"inside.txt","content":"forbidden"}"#.into(),
+                        }),
+                        StreamEvent::Done { truncated: false },
+                    ])
+                    .boxed())
+                } else {
+                    if let Some(tr) = messages.iter().rev().find(|m| m.role == Role::Tool) {
+                        *self.saw_error_result.lock().unwrap() =
+                            Some((tr.text.clone(), tr.is_error));
+                    }
+                    Ok(stream::iter(vec![
+                        StreamEvent::TextDelta("switched to allowed tool".into()),
+                        StreamEvent::Done { truncated: false },
+                    ])
+                    .boxed())
+                }
+            }
+        }
+
+        // 1) tool_allowlist 裁剪可见工具集并自动关闭未列入的 todo_write。
+        let proj = tempfile::tempdir().unwrap();
+        let mut cfg = CodingAgentConfig::new("k", "http://localhost", "m", proj.path());
+        cfg.tool_allowlist = Some(vec!["read".into(), "run_command".into()]);
+        let parts = prepare(&cfg, io_free_opts()).await.unwrap();
+        assert_eq!(parts.tool_names, vec!["read", "run_command"]);
+        assert!(
+            !parts.todo_enabled,
+            "todo_write excluded by allowlist must disable todo_enabled"
+        );
+
+        // 2) extra_middlewares 置于 WriteApprovalGate 之前：即使是工作区内写文件，也不能被下游 Allow 绕过，
+        // 且内核必须回传 is_error=true 的 ToolResult 让模型在同一回合自纠。
+        let mut cfg2 = CodingAgentConfig::new("k", "http://localhost", "m", proj.path());
+        cfg2.extra_middlewares.push(Arc::new(DenyWriteMiddleware));
+        let mut parts2 = prepare(&cfg2, io_free_opts()).await.unwrap();
+        let saw_error_result = Arc::new(std::sync::Mutex::new(None));
+        let provider = Arc::new(ScriptedProvider {
+            round: AtomicUsize::new(0),
+            saw_error_result: Arc::clone(&saw_error_result),
+        });
+        let agent = assemble(&mut parts2, &cfg2, provider).unwrap();
+        let mut handle = agent.spawn();
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "verify".into(),
+                images: vec![],
+            })
+            .unwrap();
+
+        let mut text = String::new();
+        let mut tool_results = Vec::new();
+        let mut stop = None;
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::TextDelta(delta) => text.push_str(&delta),
+                AgentEvent::ToolResult { result } => tool_results.push(result),
+                AgentEvent::TurnComplete { reason } => {
+                    stop = Some(reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        assert_eq!(stop, Some(StopReason::Stopped));
+        assert_eq!(text, "switched to allowed tool");
+        assert_eq!(tool_results.len(), 1);
+        assert!(tool_results[0].is_error);
+        assert!(tool_results[0]
+            .content
+            .contains("blocked by host middleware"));
+        let seen = saw_error_result.lock().unwrap().clone();
+        assert!(
+            seen.as_ref()
+                .is_some_and(|(content, is_err)| *is_err && content.contains("blocked")),
+            "second model round must receive is_error=true tool result: {seen:?}"
+        );
+        assert!(
+            !proj.path().join("inside.txt").exists(),
+            "blocked write must never touch disk"
         );
     }
 }

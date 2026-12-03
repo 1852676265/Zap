@@ -199,6 +199,10 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         } else {
             format!("Netzwerkverbindung abgebrochen, Versuch {attempt}/{max}")
         }.into(),
+        Msg::AgentRetryOpenTimeoutProgress { timeout_secs, attempt, max } =>
+            format!("Gateway-Zeitüberschreitung (keine Antwort nach {timeout_secs}s), Versuch {attempt}/{max}").into(),
+        Msg::AgentRetryServerErrorProgress { status, attempt, max } =>
+            format!("Upstream-Dienstfehler (HTTP {status}), Versuch {attempt}/{max}").into(),
         Msg::AgentRetryRecovered { attempts } =>
             format!("Verbindung nach {attempts} Versuch(en) wiederhergestellt, fahre fort").into(),
         Msg::AgentStreamTimeoutTerminal =>

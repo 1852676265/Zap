@@ -900,7 +900,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CmdDescMemory => "Show all saved memories".into(),
         Msg::CmdDescMcp => "Show MCP server status (subcommand: reload)".into(),
         Msg::CmdDescUndo => "Undo: roll conversation memory back a turn (/undo or /undo N)".into(),
-        Msg::CmdDescRewind => "Rewind: restore the conversation to an earlier checkpoint".into(),
+        Msg::CmdDescRewind => "Rewind: restore the conversation (code rewind is temporarily unavailable)".into(),
         Msg::CmdDescWorktree => "Git worktree isolation (create/list/done/cleanup)".into(),
         Msg::CmdDescUpgrade => "Upgrade zap to latest (subcommand: rollback)".into(),
         Msg::CmdDescPlan => "Switch to Plan mode (read-only exploration)".into(),
@@ -1425,6 +1425,10 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         } else {
             format!("Connection dropped, retrying {attempt}/{max}")
         }.into(),
+        Msg::AgentRetryOpenTimeoutProgress { timeout_secs, attempt, max } =>
+            format!("Upstream gateway timed out (no response after {timeout_secs}s), retrying {attempt}/{max}").into(),
+        Msg::AgentRetryServerErrorProgress { status, attempt, max } =>
+            format!("Upstream service error (HTTP {status}), retrying {attempt}/{max}").into(),
         Msg::AgentRetryRecovered { attempts } =>
             format!("Connection recovered after {attempts} retries, continuing").into(),
         Msg::AgentStreamTimeoutTerminal =>

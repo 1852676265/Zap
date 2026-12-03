@@ -127,6 +127,11 @@ pub trait LlmProvider: Send + Sync {
     fn context_window(&self) -> u32 {
         0
     }
+    /// 发包时是否剔除历史思考内容（例如 `reasoning_history = "exclude"`）。
+    /// 内核用它避免把不上线的 `reasoning` 计入 prompt 水位估算。
+    fn excludes_reasoning_history(&self) -> bool {
+        false
+    }
     /// Bind this provider to its owning Agent's session id, ONCE. The kernel calls
     /// this at spawn — the single point where the session id (allocated by the coding
     /// layer's `prepare`, threaded in via `AgentBuilder::session_id`) meets the
@@ -140,6 +145,9 @@ pub trait LlmProvider: Send + Sync {
     /// that don't forward an affinity id, and test doubles, ignore it. Never called ⇒
     /// no affinity (header omitted) — the neutral default for session-less sub-agents.
     fn bind_session_id(&self, _session_id: &str) {}
+    /// 重建底层 HTTP 连接池，丢弃可能已半开/僵死的 Keep-Alive 或 HTTP/2 连接。
+    /// 仅在内核触发传输断连、首字节超时或流卡死重试前调用；默认空实现以兼容测试替身。
+    fn reset_connection_pool(&self) {}
     /// Open the stream for one turn. `Err` = a failed OPEN (auth/connect/etc.);
     /// the stream itself may then still fail mid-flight via `StreamEvent::Error`.
     ///

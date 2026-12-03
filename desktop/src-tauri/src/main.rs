@@ -241,6 +241,11 @@ fn main() {
             }
         }))
         .manage(ChildSlot(child))
+        .invoke_handler(tauri::generate_handler![
+            terminal_check_status,
+            terminal_install_cli,
+            terminal_uninstall_cli,
+        ])
         .setup(|app| {
             let webui_origin = Arc::new(Mutex::new(None));
             let nav_origin = Arc::clone(&webui_origin);
@@ -250,6 +255,31 @@ fn main() {
                 tauri::WebviewUrl::App("index.html".into()),
             )
             .title("Zap")
+            .initialization_script(r#"
+                (() => {
+                    const start = () => {
+                        const root = document.documentElement;
+                        if (!root) return;
+                        let last;
+                        const sync = () => {
+                            const preference = root.getAttribute('data-theme-preference');
+                            const theme = ['light', 'dark', 'system'].includes(preference)
+                                ? preference : 'system';
+                            if (theme === last) return;
+                            last = theme;
+                            const invoke = window.__TAURI__?.core?.invoke ?? window.__TAURI_INTERNALS__?.invoke;
+                            if (!invoke) return;
+                            invoke('plugin:window|set_theme', { value: theme === 'system' ? null : theme }).catch(() => {
+                                if (last === theme) last = undefined;
+                            });
+                        };
+                        new MutationObserver(sync).observe(root, { attributes: true, attributeFilter: ['data-theme-preference'] });
+                        sync();
+                    };
+                    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+                    else start();
+                })();
+            "#)
             .inner_size(1280.0, 800.0)
             .resizable(true)
             .on_navigation(move |url| {
@@ -343,6 +373,106 @@ fn main() {
 
 struct ChildSlot(Mutex<Option<std::process::Child>>);
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalInstallOptions {
+    #[serde(default)]
+    replace: bool,
+    #[serde(default = "default_true")]
+    ensure_path: bool,
+    #[serde(default)]
+    path_only: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn ensure_authorized_webview(webview: &tauri::Webview) -> Result<(), String> {
+    let url = webview.url().map_err(|e| format!("无法获取窗口地址: {e}"))?;
+    if is_shell_internal_url(&url) {
+        return Ok(());
+    }
+    if matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(is_loopback_host)
+    {
+        return Ok(());
+    }
+    Err("未授权的 WebView 来源".to_string())
+}
+
+fn run_bundle_cli_json(cli: &Path, args: &[&str]) -> Result<serde_json::Value, String> {
+    let mut cmd = Command::new(cli);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    suppress_console(&mut cmd);
+    let output = cmd.output().map_err(|e| format!("无法运行内置 CLI: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+        return Ok(value);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(format!(
+        "内置 CLI 返回异常（{}）：{}{}",
+        output.status,
+        stdout.trim(),
+        stderr.trim()
+    ))
+}
+
+#[tauri::command]
+async fn terminal_check_status(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+) -> Result<serde_json::Value, String> {
+    ensure_authorized_webview(&webview)?;
+    let cli = bundled_cli(&app).ok_or_else(|| "安装包中缺少内置 CLI".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        run_bundle_cli_json(&cli, &["self", "status", "--json"])
+    })
+    .await
+    .map_err(|e| format!("终端检查任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn terminal_install_cli(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    options: TerminalInstallOptions,
+) -> Result<serde_json::Value, String> {
+    ensure_authorized_webview(&webview)?;
+    let cli = bundled_cli(&app).ok_or_else(|| "安装包中缺少内置 CLI".to_string())?;
+    let mut args: Vec<&str> = vec!["self", "install-cli", "--json"];
+    if options.replace {
+        args.push("--replace");
+    }
+    if !options.ensure_path {
+        args.push("--no-ensure-path");
+    }
+    if options.path_only {
+        args.push("--path-only");
+    }
+    tauri::async_runtime::spawn_blocking(move || run_bundle_cli_json(&cli, &args))
+        .await
+        .map_err(|e| format!("终端安装任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn terminal_uninstall_cli(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+) -> Result<serde_json::Value, String> {
+    ensure_authorized_webview(&webview)?;
+    let cli = bundled_cli(&app).ok_or_else(|| "安装包中缺少内置 CLI".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        run_bundle_cli_json(&cli, &["self", "uninstall-cli", "--json"])
+    })
+    .await
+    .map_err(|e| format!("终端卸载任务失败: {e}"))?
+}
+
 struct WebuiLaunch {
     bin: PathBuf,
     port: u16,
@@ -399,8 +529,13 @@ fn spawn_desktop_server(
         .arg("--no-open")
         .arg("--token")
         .arg(&launch.token);
+    let desktop_pid = std::process::id().to_string();
     cmd.env("ZAP_DESKTOP", "1");
+    cmd.env("ZAP_DESKTOP_MANAGED", "1");
+    cmd.env("ZAP_DESKTOP_PID", &desktop_pid);
     cmd.env("JEIKCODE_DESKTOP", "1");
+    cmd.env("JEIKCODE_DESKTOP_MANAGED", "1");
+    cmd.env("JEIKCODE_DESKTOP_PID", &desktop_pid);
     if exact_port {
         // 与 updater 的同名变量一致：只绑定这个端口，不顺延，也不关闭别的进程。
         cmd.env("ZAP_RESTART_EXACT_PORT", "1");

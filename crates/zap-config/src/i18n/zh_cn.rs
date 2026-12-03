@@ -887,7 +887,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CmdDescMemory => "显示所有已保存的记忆".into(),
         Msg::CmdDescMcp => "显示 MCP 服务器状态（子命令：reload）".into(),
         Msg::CmdDescUndo => "撤销：把对话记忆回退一轮（/undo 或 /undo N）".into(),
-        Msg::CmdDescRewind => "回退：把对话恢复到更早的检查点".into(),
+        Msg::CmdDescRewind => "回退：恢复对话（代码回退暂不可用）".into(),
         Msg::CmdDescWorktree => "Git 工作树隔离（create/list/done/cleanup）".into(),
         Msg::CmdDescUpgrade => "升级到最新版本（子命令：rollback）".into(),
         Msg::CmdDescPlan => "切换到 Plan 模式（只读探索）".into(),
@@ -1398,6 +1398,10 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         } else {
             format!("网络连接中断，正在重试 {attempt}/{max} 次")
         }.into(),
+        Msg::AgentRetryOpenTimeoutProgress { timeout_secs, attempt, max } =>
+            format!("网关响应超时（等待首字节超过 {timeout_secs} 秒），正在重试 {attempt}/{max} 次").into(),
+        Msg::AgentRetryServerErrorProgress { status, attempt, max } =>
+            format!("上游服务异常（HTTP {status}），正在重试 {attempt}/{max} 次").into(),
         Msg::AgentRetryRecovered { attempts } =>
             format!("连接已恢复（重试 {attempts} 次后继续）").into(),
         Msg::AgentStreamTimeoutTerminal =>

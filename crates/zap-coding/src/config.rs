@@ -306,6 +306,10 @@ pub struct CodingAgentConfig {
     pub extra_tools: Vec<Arc<dyn zap_kernel::tool::Tool>>,
     /// 宿主驱动额外挂载的生命周期 Hook（例如 daemon 侧的 `NeuralMemoryHook`，用于 `pre_request` 瞬态注入）。
     pub extra_hooks: Vec<Arc<dyn zap_kernel::hook::LifecycleHooks>>,
+    /// 宿主驱动额外挂载的工具级中间件（例如团队只读/QA 验收访问边界），按声明顺序挂载在 `turn_execution_policy` 之后、`WriteApprovalGate`/`ApprovalMiddleware` 之前。
+    pub extra_middlewares: Vec<Arc<dyn zap_kernel::middleware::ToolMiddleware>>,
+    /// 可选的工具名白名单；为 `Some` 时仅挂载并暴露列表内的工具，未列入的工具不会出现在模型可见的 `ToolDef` 中。
+    pub tool_allowlist: Option<Vec<String>>,
 }
 
 /// Host-resolved inputs shared by CLI and daemon runtime construction.
@@ -383,6 +387,10 @@ pub struct CodingRuntimeConfig {
     pub extra_tools: Vec<Arc<dyn zap_kernel::tool::Tool>>,
     /// 宿主驱动额外挂载的生命周期 Hook（透传给 [`CodingAgentConfig::extra_hooks`]）。
     pub extra_hooks: Vec<Arc<dyn zap_kernel::hook::LifecycleHooks>>,
+    /// 宿主驱动额外挂载的工具级中间件（透传给 [`CodingAgentConfig::extra_middlewares`]）。
+    pub extra_middlewares: Vec<Arc<dyn zap_kernel::middleware::ToolMiddleware>>,
+    /// 可选的工具名白名单（透传给 [`CodingAgentConfig::tool_allowlist`]）。
+    pub tool_allowlist: Option<Vec<String>>,
 }
 
 impl CodingRuntimeConfig {
@@ -503,6 +511,8 @@ impl CodingRuntimeConfig {
             shared_mcp_registry: None,
             extra_tools: Vec::new(),
             extra_hooks: Vec::new(),
+            extra_middlewares: Vec::new(),
+            tool_allowlist: None,
         }
     }
 
@@ -559,6 +569,8 @@ impl CodingRuntimeConfig {
         config.tool_output_no_fold_tools = self.tool_output_no_fold_tools.clone();
         config.extra_tools = self.extra_tools.clone();
         config.extra_hooks = self.extra_hooks.clone();
+        config.extra_middlewares = self.extra_middlewares.clone();
+        config.tool_allowlist = self.tool_allowlist.clone();
         config
     }
 }
@@ -928,6 +940,8 @@ impl CodingAgentConfig {
             tool_output_no_fold_tools: Vec::new(),
             extra_tools: Vec::new(),
             extra_hooks: Vec::new(),
+            extra_middlewares: Vec::new(),
+            tool_allowlist: None,
         }
     }
 }

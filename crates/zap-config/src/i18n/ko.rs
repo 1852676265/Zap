@@ -199,6 +199,10 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         } else {
             format!("네트워크 연결 끊김: 재시도 중({attempt}/{max})")
         }.into(),
+        Msg::AgentRetryOpenTimeoutProgress { timeout_secs, attempt, max } =>
+            format!("게이트웨이 응답 시간 초과({timeout_secs}초 응답 없음): 재시도 중({attempt}/{max})").into(),
+        Msg::AgentRetryServerErrorProgress { status, attempt, max } =>
+            format!("업스트림 서비스 오류(HTTP {status}): 재시도 중({attempt}/{max})").into(),
         Msg::AgentRetryRecovered { attempts } =>
             format!("연결이 복구되었습니다({attempts}회 재시도 후 계속 진행)").into(),
         Msg::AgentStreamTimeoutTerminal =>

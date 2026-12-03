@@ -129,7 +129,8 @@ impl AnthropicConfig {
 pub struct AnthropicProvider {
     cfg: AnthropicConfig,
     policy: ReasoningPolicy,
-    client: reqwest::Client,
+    /// 可热重建的共享 HTTP 连接池：遇半开连接、TLS 损坏或首字节/流超时时换池，避免重试继续复用死连接。
+    client: std::sync::Arc<super::openai_compat::SwappableClient>,
     url: String,
     /// Stable per-conversation id bound ONCE by the kernel; see the field on
     /// `OpenAiCompatProvider`. `OnceLock` — constant for the provider's life.
@@ -153,13 +154,12 @@ impl AnthropicProvider {
     pub fn new(cfg: AnthropicConfig) -> Result<Self, ProviderError> {
         let policy = Self::resolve_policy(&cfg);
         let url = messages_endpoint_url(&cfg.base_url);
-        let client = super::openai_compat::shared_provider_http_client(
+        let client = std::sync::Arc::new(super::openai_compat::SwappableClient::new_shared(
             cfg.connect_timeout,
             cfg.skip_tls_verify,
             cfg.user_agent.clone(),
             zap_config::tls::should_cap_url(&url),
-            false,
-        )?;
+        )?);
         Ok(Self {
             cfg,
             policy,
@@ -180,8 +180,18 @@ impl LlmProvider for AnthropicProvider {
         self.cfg.context_window
     }
 
+    fn excludes_reasoning_history(&self) -> bool {
+        self.policy == ReasoningPolicy::Exclude
+    }
+
     fn bind_session_id(&self, session_id: &str) {
         let _ = self.session_id.set(session_id.to_string());
+    }
+
+    fn reset_connection_pool(&self) {
+        let _ = self
+            .client
+            .rebuild(zap_config::tls::should_cap_url(&self.url));
     }
 
     async fn chat_stream(
@@ -239,10 +249,12 @@ impl LlmProvider for AnthropicProvider {
                 loop {
                     match tokio::time::timeout(idle, byte_stream.next()).await {
                         Err(_elapsed) => {
+                            let _ = client.rebuild(zap_config::tls::should_cap_url(&url));
                             yield StreamEvent::Error(ProviderError {
                                 retryable: false,
                                 resumable: true,
-                                message: "stream idle timeout".to_string(),
+                                message: format!("stream idle timeout ({}s)", idle.as_secs()),
+                                code: Some("stream_idle_timeout".to_string()),
                                 ..Default::default()
                             });
                             return;
@@ -264,6 +276,11 @@ impl LlmProvider for AnthropicProvider {
                             return;
                         }
                         Ok(Some(Err(e))) => {
+                            if retry::is_stale_connection_error(&e)
+                                || retry::chain_has_tls_corruption(&e)
+                            {
+                                let _ = client.rebuild(zap_config::tls::should_cap_url(&url));
+                            }
                             yield StreamEvent::Error(ProviderError {
                                 retryable: false,
                                 resumable: true,
@@ -312,7 +329,7 @@ impl LlmProvider for AnthropicProvider {
 /// transport) per `policy`. Shared by the initial open and the mid-stream
 /// re-open so both paths behave identically.
 async fn open_stream(
-    client: &reqwest::Client,
+    client: &super::openai_compat::SwappableClient,
     url: &str,
     body: &Value,
     api_key: &str,
@@ -323,18 +340,23 @@ async fn open_stream(
     open_timeout: Duration,
 ) -> Result<reqwest::Response, ProviderError> {
     let mut attempt = 1u32;
+    let mut tls12_probe = false;
     loop {
-        let mut req = client
+        let http = client.get();
+        let mut req = http
             .post(url)
             .header("x-api-key", api_key)
             .header("anthropic-version", anthropic_version)
             .json(body);
         // Stable session id → gateway prefix-cache affinity. Empty ⇒ omitted.
         req = super::apply_session_affinity(req, session_id);
+        let was_capped = tls12_probe || zap_config::tls::should_cap_url(url);
         // TTFB watchdog for THIS attempt (mirrors openai_compat): bounds only the
         // silent-gateway wait, never a slow streaming body.
         let send = match retry::send_with_ttfb(req, open_timeout).await {
             retry::OpenSend::Timeout => {
+                // 首字节等待超时说明该连接可能已在代理/网关侧静默半开，重建连接池避免下次复用同一死连接。
+                let _ = client.rebuild(was_capped);
                 if attempt < policy.max_attempts {
                     tokio::time::sleep(retry::compute_backoff(attempt, policy)).await;
                     attempt += 1;
@@ -347,6 +369,10 @@ async fn open_stream(
         };
         match send {
             Ok(resp) => {
+                if tls12_probe {
+                    zap_config::tls::latch_managed_tls12();
+                    tls12_probe = false;
+                }
                 let code = resp.status().as_u16();
                 if !resp.status().is_success() {
                     if retry::should_retry_open_status(code, rate_limit_retry_owner)
@@ -381,11 +407,31 @@ async fn open_stream(
                 return Ok(resp);
             }
             Err(e) => {
-                if retry::is_retryable_reqwest_error(&e) && attempt < policy.max_attempts {
-                    let wait = retry::compute_backoff(attempt, policy);
-                    tokio::time::sleep(wait).await;
-                    attempt += 1;
-                    continue;
+                let retryable = retry::is_retryable_reqwest_error(&e);
+                let tls_corruption = retry::chain_has_tls_corruption(&e);
+                let try_tls12 = retryable
+                    && zap_config::tls::should_try_fallback(
+                        url,
+                        was_capped,
+                        e.is_connect() || tls_corruption,
+                    );
+                let needs_rebuild = retryable
+                    && (try_tls12 || retry::is_stale_connection_error(&e) || tls_corruption);
+                if attempt < policy.max_attempts {
+                    if retryable {
+                        let wait = retry::compute_backoff(attempt, policy);
+                        tokio::time::sleep(wait).await;
+                        if needs_rebuild {
+                            let capped = try_tls12 || was_capped;
+                            client.rebuild(capped)?;
+                            tls12_probe = capped;
+                        }
+                        attempt += 1;
+                        continue;
+                    }
+                } else if needs_rebuild {
+                    let capped = try_tls12 || was_capped;
+                    let _ = client.rebuild(capped);
                 }
                 return Err(open_error(e));
             }

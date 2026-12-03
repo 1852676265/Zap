@@ -9,6 +9,7 @@ pub const DEFAULT_MAX_REPAIRS: u32 = 2;
 pub const HARD_CAP_MAX_REPAIRS: u32 = 3;
 pub const MAX_CONTRACT_CHARS: usize = 3600;
 pub const MAX_EXCERPT_CHARS: usize = 2400;
+pub const MAX_DELIVERED_SQL_CHARS: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,6 +115,57 @@ pub struct TeamImage {
     pub data: String,
 }
 
+/// 拆单阶段识别出的关键业务二选一澄清项（附带默认推荐项，零阻塞可直接开工，也可一键切换）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanClarificationItem {
+    #[serde(default)]
+    pub id: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub selected: String,
+    #[serde(default)]
+    pub custom_note: String,
+}
+
+pub fn format_confirmed_clarifications(items: &[PlanClarificationItem]) -> String {
+    let lines: Vec<String> = items
+        .iter()
+        .filter_map(|it| {
+            let q = it.question.trim();
+            if q.is_empty() {
+                return None;
+            }
+            let ans = if !it.custom_note.trim().is_empty() {
+                if it.selected.trim().is_empty() {
+                    it.custom_note.trim().to_string()
+                } else {
+                    format!("{} ({})", it.selected.trim(), it.custom_note.trim())
+                }
+            } else if !it.selected.trim().is_empty() {
+                it.selected.trim().to_string()
+            } else {
+                it.options
+                    .first()
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            };
+            if ans.is_empty() {
+                None
+            } else {
+                Some(format!("- {q} => {ans}"))
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("Confirmed requirement decisions:\n{}", lines.join("\n"))
+    }
+}
+
 /// 一次完整的跨项目协作任务单（支持 `pipeline` 四阶段研发流 与 `triage` 跨库联合排障会诊）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -136,6 +188,9 @@ pub struct TeamRun {
     /// 阶段 1：主控生成的整体《执行计划》
     #[serde(default)]
     pub execution_plan: String,
+    /// 阶段 1：拆单识别出的关键业务分叉确认项（含默认推荐选择）
+    #[serde(default)]
+    pub clarifications: Vec<PlanClarificationItem>,
     /// 阶段 2：SQL 智能体设计的《表结构 DDL + 字段说明》
     #[serde(default)]
     pub sql_schema_draft: String,
@@ -160,6 +215,9 @@ pub struct TeamRun {
     /// 新建任务附带的截图/效果图（支持视觉识别与前后端还原）
     #[serde(default)]
     pub goal_images: Vec<TeamImage>,
+    /// 本任务单新建时绑定的项目目录列表（后续返工、新一期、新增成员及主控派人始终以本单绑定项目为准）
+    #[serde(default)]
+    pub bound_projects: Vec<TeamProjectPreset>,
     /// 乐观锁递增版本号（CAS 防旧快照覆盖）
     #[serde(default)]
     pub revision: u64,
@@ -172,6 +230,9 @@ pub struct TeamRun {
     /// 本单主控经理（鲸鱼管家）绑定的专属记忆智能体 ID（默认 `"none"`）
     #[serde(default = "default_agent_none")]
     pub lead_agent_id: String,
+    /// 本单主控调度/只读代码分析持久会话 ID（支持工作台查看主控会话与一键跳转原生实时会话）
+    #[serde(default)]
+    pub lead_session_id: String,
     /// 当前所属迭代期号（从 1 开始递增）
     #[serde(default = "default_round_one")]
     pub current_round_no: u32,
@@ -262,7 +323,7 @@ pub struct TeamTask {
     pub contract_summary: String,
     #[serde(default)]
     pub last_output_excerpt: String,
-    /// `""` | `"passed"` | `"rejected"` | `"skipped"` | `"qa_rework"` | `"routed_rework"` | `"retest"`
+    /// `""` | `"passed"` | `"rejected"` | `"exec_error"` | `"skipped"` | `"qa_rework"` | `"routed_rework"` | `"retest"`
     #[serde(default)]
     pub verify_verdict: String,
     #[serde(default)]
@@ -272,6 +333,18 @@ pub struct TeamTask {
     /// 当前这一期单独记录的改动文件（开新一期时对选中成员清零；`touched_files` 保留累计全量）
     #[serde(default)]
     pub round_touched_files: Vec<String>,
+    /// 本期成员通过面板直出通道提交的完整无截断可执行 SQL 脚本（供 SQL 成员只读交付，不写盘、不受契约长度截断）
+    #[serde(default)]
+    pub delivered_sql: String,
+    /// 本期最近一次原地返工单独提炼出的问题修复 / 变更 SQL（仅含本次返工修改部分，便于核查或单独补跑）
+    #[serde(default)]
+    pub rework_sql: String,
+    /// 当前期该成员累计的实际活跃运行秒数（仅计入真实执行/验收/修复耗时，不含跨期、暂停或隔夜等待时间）
+    #[serde(default)]
+    pub round_duration_secs: u64,
+    /// 当前正在执行中的这一次尝试的起始时间戳（仅在 running/verifying/repairing 期间非空，结账时累加至 round_duration_secs 并清空）
+    #[serde(default)]
+    pub active_started_at: String,
     #[serde(default)]
     pub started_at: String,
     #[serde(default)]
@@ -363,6 +436,27 @@ pub struct TeamRoundTaskSnapshot {
     pub verify_feedback: String,
     #[serde(default)]
     pub touched_files: Vec<String>,
+    /// 该成员在本期实际累计运行秒数
+    #[serde(default)]
+    pub duration_secs: u64,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: String,
+}
+
+/// 单期原地返工中单独列出的问题修复 / 变更 SQL 补丁记录。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamRoundSqlPatch {
+    #[serde(default)]
+    pub seq: u32,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub patch_sql: String,
+    #[serde(default)]
+    pub created_at: String,
 }
 
 /// 团队整体分期迭代存档快照（第 1 期 / 第 2 期 …）。
@@ -388,6 +482,9 @@ pub struct TeamRound {
     pub interface_spec: String,
     #[serde(default)]
     pub delivery_sql: String,
+    /// 本期历次返工单独列出的问题修复 SQL 记录（主 `delivery_sql` 始终展示合并后的本期最新完整可上线 SQL）
+    #[serde(default)]
+    pub rework_sql_patches: Vec<TeamRoundSqlPatch>,
     #[serde(default)]
     pub synthesis_report: String,
     #[serde(default)]
@@ -428,8 +525,98 @@ pub(crate) fn path_to_clean_str(p: &std::path::Path) -> String {
     clean_path_str(&p.to_string_lossy())
 }
 
+/// 合并并按目录去重生成本任务单的权威绑定项目列表（保留新建时显式绑定的全部项目，并补齐已有任务目录）。
+pub(crate) fn merge_bound_projects(
+    primary: &[TeamProjectPreset],
+    tasks: &[TeamTask],
+) -> Vec<TeamProjectPreset> {
+    let mut out: Vec<TeamProjectPreset> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_one = |name: &str, domain: &str, dir: &str, agent_id: &str, model: &str| {
+        let clean_dir = clean_path_str(dir);
+        if clean_dir.is_empty() {
+            return;
+        }
+        let key = clean_dir.trim_end_matches('/').to_ascii_lowercase();
+        if key.is_empty() || !seen.insert(key) {
+            return;
+        }
+        let dom = normalize_domain(domain);
+        let resolved_name = {
+            let n = name.trim();
+            if !n.is_empty() {
+                n.to_string()
+            } else {
+                std::path::Path::new(&clean_dir)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_else(|| clean_dir.clone())
+            }
+        };
+        let aid = agent_id.trim();
+        out.push(TeamProjectPreset {
+            id: format!("bp_{}", out.len() + 1),
+            name: resolved_name,
+            domain: dom,
+            working_dir: clean_dir,
+            agent_id: if aid.is_empty() {
+                "none".to_string()
+            } else {
+                aid.to_string()
+            },
+            avatar_id: String::new(),
+            model: model.trim().to_string(),
+            notes: String::new(),
+            sort_order: out.len(),
+            updated_at: String::new(),
+        });
+    };
+    for p in primary {
+        push_one(&p.name, &p.domain, &p.working_dir, &p.agent_id, &p.model);
+    }
+    for t in tasks {
+        let nm = if !t.project_name.trim().is_empty() {
+            t.project_name.as_str()
+        } else {
+            ""
+        };
+        push_one(nm, &t.domain, &t.working_dir, &t.agent_id, &t.model);
+    }
+    out
+}
+
 pub(crate) fn now_ts() -> String {
     Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// 计算两个本地时间戳字符串之间的非负秒数差（兼容 `YYYY-MM-DD HH:MM:SS` 与 ISO `T` 分隔格式）。
+pub(crate) fn elapsed_secs_between(start_ts: &str, end_ts: &str) -> u64 {
+    fn parse_naive_secs(raw: &str) -> Option<i64> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+            return Some(dt.and_utc().timestamp());
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            return Some(dt.timestamp());
+        }
+        let normalized = s.replace('T', " ");
+        let prefix = normalized.get(..19).unwrap_or(normalized.as_str());
+        chrono::NaiveDateTime::parse_from_str(prefix, "%Y-%m-%d %H:%M:%S")
+            .ok()
+            .map(|dt| dt.and_utc().timestamp())
+    }
+    let (Some(a), Some(b)) = (parse_naive_secs(start_ts), parse_naive_secs(end_ts)) else {
+        return 0;
+    };
+    if b <= a {
+        0
+    } else {
+        // 单段上限 24 小时，防止异常休眠或时钟跳变污染累计运行耗时
+        (b - a).min(24 * 3600) as u64
+    }
 }
 
 pub(crate) fn new_team_id(prefix: &str) -> String {

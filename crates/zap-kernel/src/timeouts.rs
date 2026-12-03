@@ -91,16 +91,25 @@ impl TimeoutPolicy {
         }
     }
 
-    /// Adapter byte-idle fuse: longest content wait, at least `open`.
+    /// Adapter byte-idle fuse: longest content wait plus a small grace margin, at least `open`.
     /// Heartbeats keep this alive; the kernel content clock is the real guard.
+    ///
+    /// 保持严格大于各阶段 `phase_limit`，确保静默卡死由内核的阶段时钟（`Ttft`/`Transition`/`Streaming`）
+    /// 先行捕获，避免在整秒边界（如 360s）与底层字节空闲看门狗撞车而被误判成网络断流。
     pub fn idle_watchdog(self) -> Duration {
-        self.ttft
+        const WATCHDOG_GRACE_SECS: u64 = 15;
+        let max_phase = self
+            .ttft
             .into_iter()
             .chain(self.transition)
             .chain(self.streaming)
-            .chain(std::iter::once(self.open))
-            .max()
-            .unwrap_or(self.open)
+            .max();
+        match max_phase {
+            Some(d) => d
+                .saturating_add(Duration::from_secs(WATCHDOG_GRACE_SECS))
+                .max(self.open),
+            None => self.open,
+        }
     }
 }
 
@@ -150,7 +159,8 @@ mod tests {
             p.phase_limit(StreamPhase::Streaming),
             Some(Duration::from_secs(360))
         );
-        assert_eq!(p.idle_watchdog(), Duration::from_secs(360));
+        assert_eq!(p.idle_watchdog(), Duration::from_secs(375));
+        assert!(p.idle_watchdog() > p.phase_limit(StreamPhase::Streaming).unwrap());
         assert_eq!(p.connect, Duration::from_secs(10));
         assert_eq!(p.open, Duration::from_secs(180));
     }

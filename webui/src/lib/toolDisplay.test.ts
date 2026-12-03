@@ -19,6 +19,8 @@ import {
   formatToolCompactJson,
   formatToolDetail,
   compactToolDetail,
+  compactToolDisplay,
+  frontendToolAlias,
   colorizeInlineJson,
 } from './toolDisplay.ts';
 
@@ -60,6 +62,96 @@ test('compactToolDetail uses the last path segment and keeps read ranges / grep 
     compactToolDetail('grep', JSON.stringify({ pattern: 'TODO', path: 'webui/src/components' })),
     'components · TODO',
   );
+});
+
+test('frontend aliases shorten long tool names without touching backend names', () => {
+  assert.equal(frontendToolAlias('run_command'), 'Bash');
+  assert.equal(frontendToolAlias('bash'), 'Bash');
+  assert.equal(frontendToolAlias('code_explore'), 'Explore');
+  assert.equal(frontendToolAlias('long_bash_keyword_actions'), 'Keywords');
+  assert.equal(frontendToolAlias('request_user_input'), 'Ask');
+  assert.equal(frontendToolAlias('todo_write'), 'Todo');
+  assert.equal(frontendToolAlias('jeikcode_config'), 'Config');
+  assert.equal(
+    frontendToolAlias('mcp__brave-search__brave_web_search'),
+    'brave-search / brave_web_search',
+  );
+  assert.equal(frontendToolAlias('mcp__lonely'), 'lonely');
+});
+
+test('compactToolDisplay puts description first and tones the key parameter', () => {
+  const read = compactToolDisplay(
+    'read',
+    JSON.stringify({ path: 'webui/src/styles/app.css', offset: 4808, limit: 150 }),
+  );
+  assert.deepEqual(read.description, [{ text: 'Read', tone: 'name' }]);
+  assert.deepEqual(read.params, [
+    { text: 'app.css', tone: 'path' },
+    { text: ' ', tone: 'punct' },
+    { text: '4808-4957', tone: 'range' },
+  ]);
+
+  const grep = compactToolDisplay('grep', JSON.stringify({ pattern: 'TODO', path: '.' }));
+  assert.deepEqual(grep.params, [{ text: 'TODO', tone: 'pattern' }]);
+
+  const edit = compactToolDisplay('edit', JSON.stringify({ path: 'a/b/app.tsx' }));
+  assert.deepEqual(edit.params, [{ text: 'app.tsx', tone: 'path' }]);
+});
+
+test('bash summary is the description; command is the key parameter', () => {
+  const display = compactToolDisplay(
+    'run_command',
+    JSON.stringify({ summary: '运行测试', command: 'npm test' }),
+  );
+  assert.deepEqual(display.description, [
+    { text: 'Bash', tone: 'name' },
+    { text: ' · ', tone: 'punct' },
+    { text: '运行测试', tone: 'summary' },
+  ]);
+  assert.deepEqual(display.params, [{ text: 'npm test', tone: 'command' }]);
+
+  const noSummary = compactToolDisplay('bash', JSON.stringify({ command: 'git status' }));
+  assert.deepEqual(noSummary.description, [{ text: 'Bash', tone: 'name' }]);
+  assert.deepEqual(noSummary.params, [{ text: 'git status', tone: 'command' }]);
+});
+
+test('MCP display uses the real server/tool and task uses its first label', () => {
+  const mcp = compactToolDisplay(
+    'mcp__brave-search__brave_web_search',
+    JSON.stringify({ query: 'rust async' }),
+  );
+  assert.deepEqual(mcp.description, [
+    { text: 'brave-search', tone: 'mcp' },
+    { text: ' / ', tone: 'punct' },
+    { text: 'brave_web_search', tone: 'mcp' },
+  ]);
+  assert.deepEqual(mcp.params, [{ text: 'rust async', tone: 'pattern' }]);
+
+  const todoPlan = compactToolDisplay(
+    'todo_write',
+    JSON.stringify({ plan: [{ content: '修复登录' }, { content: '补测试' }] }),
+  );
+  assert.deepEqual(todoPlan.params, [
+    { text: '修复登录', tone: 'title' },
+    { text: ' · ', tone: 'punct' },
+    { text: '×2', tone: 'count' },
+  ]);
+  const todoActions = compactToolDisplay(
+    'todo_write',
+    JSON.stringify({ actions: [{ action: 'add', content: '检查发布资产' }] }),
+  );
+  assert.deepEqual(todoActions.params, [{ text: '检查发布资产', tone: 'title' }]);
+
+  const task = compactToolDisplay(
+    'task',
+    JSON.stringify({ tasks: [{ description: 'Fix parser' }, { description: 'Add tests' }] }),
+  );
+  assert.deepEqual(task.description, [
+    { text: 'Task', tone: 'name' },
+    { text: ' · ', tone: 'punct' },
+    { text: 'Fix parser', tone: 'summary' },
+  ]);
+  assert.deepEqual(task.params, [{ text: '×2', tone: 'count' }]);
 });
 
 test('formatToolDetail puts summary then command ahead of shell', () => {
@@ -106,6 +198,32 @@ test('parseDiffPreview colors add/del and ignores non-diff output', () => {
     ),
   );
   assert.equal(looksLikeUnifiedDiff('Created new file foo.rs (12 bytes)'), false);
+});
+
+// write 新建文件时后端会附带 `@@ -0,0 +1,N @@` 的全新增 diff（仅人类展示）。
+// 这里锁定前端解析契约：它必须被识别为 diff，且每一行都是新增、行号从 1 开始。
+test('new-file diff from write colors every created line green', () => {
+  const output = [
+    'Created src/new.rs (34 bytes, 3 lines)',
+    '--- a/src/new.rs',
+    '+++ b/src/new.rs',
+    '@@ -0,0 +1,3 @@',
+    '+fn main() {',
+    '+    println!("hi");',
+    '+}',
+  ].join('\n');
+  assert.equal(looksLikeUnifiedDiff(output), true);
+  const lines = parseDiffPreview(output);
+  const adds = lines.filter((l) => l.kind === 'add');
+  assert.deepEqual(
+    adds.map((l) => l.newLine),
+    [1, 2, 3],
+  );
+  assert.equal(
+    lines.some((l) => l.kind === 'del'),
+    false,
+    'a brand-new file has no deleted lines',
+  );
 });
 
 test('bullet lists and code_explore output are not treated as diffs', () => {

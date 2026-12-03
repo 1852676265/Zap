@@ -4445,6 +4445,8 @@ impl ActiveChatRegistry {
                     }
                 };
                 let notified = finished.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 {
                     let ops = self.shards.operations[op_shard].read().await;
                     if !ops.contains_key(&operation_id) {
@@ -4459,6 +4461,66 @@ impl ActiveChatRegistry {
             None => {
                 await_release.await;
                 true
+            }
+        }
+    }
+
+    /// 等待 `alias` 当前占用会话释放：
+    /// - 若占用者已进入取消或终态收尾（`stopped || terminal_reached`），沿用 `winding_down_timeout` 等待 `complete()` 释放；
+    /// - 若占用者仍在活跃生成中，仅在较短的 `active_grace_timeout` 内等待其自然结束或切入收尾态，避免强行打断原生会话；
+    /// - 外部 `cancel` 触发时立即中止等待并返回 `false`。
+    async fn wait_for_session_release(
+        &self,
+        alias: &str,
+        winding_down_timeout: Duration,
+        active_grace_timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let start = tokio::time::Instant::now();
+        let winding_deadline = start + winding_down_timeout;
+        let active_deadline = start + active_grace_timeout;
+        loop {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            let Some(operation_id) = self.operation_for_session(alias).await else {
+                return true;
+            };
+            let op_shard = active_chat_shard_idx(&operation_id);
+            let (finished, is_winding_down) = {
+                let ops = self.shards.operations[op_shard].read().await;
+                match ops.get(&operation_id) {
+                    None => return true,
+                    Some(op) => (op.finished.clone(), op.stopped || op.terminal_reached),
+                }
+            };
+            let now = tokio::time::Instant::now();
+            let effective_deadline = if is_winding_down {
+                winding_deadline
+            } else {
+                active_deadline.min(winding_deadline)
+            };
+            if now >= effective_deadline {
+                return self.operation_for_session(alias).await.is_none();
+            }
+            let notified = finished.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let ops = self.shards.operations[op_shard].read().await;
+                if !ops.contains_key(&operation_id) {
+                    continue;
+                }
+            }
+            let wake_at = if is_winding_down {
+                effective_deadline
+            } else {
+                (now + Duration::from_millis(120)).min(effective_deadline)
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => return false,
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(wake_at) => {}
             }
         }
     }
@@ -7634,15 +7696,6 @@ fn format_tool_args(tool_name: &str, args_json: &str) -> String {
                 "subtask".to_string()
             }
         }
-        "list_directory" => {
-            // Schema primary key is `target_directory`; `path` is a serde alias for older calls.
-            let path = args
-                .get("target_directory")
-                .or_else(|| args.get("path"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(".");
-            short_path(path)
-        }
         "grep" => {
             let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
@@ -7709,8 +7762,14 @@ fn cors_layer() -> CorsLayer {
             header::AUTHORIZATION,
             header::IF_NONE_MATCH,
             HeaderName::from_static("x-zap-client"),
+            HeaderName::from_static("x-jeikcode-client"),
+            HeaderName::from_static("x-zap-desktop-window"),
+            HeaderName::from_static("x-jeikcode-desktop-window"),
         ])
-        .expose_headers([header::ETAG])
+        .expose_headers([
+            header::ETAG,
+            HeaderName::from_static(SESSION_SERVER_TIME_HEADER),
+        ])
         .allow_credentials(true)
 }
 
@@ -7759,10 +7818,11 @@ async fn activity_tracker_middleware(
         }
     }
 
-    // Resolve client mode from X-JeikCode-Client header
+    // 优先读取 X-Zap-Client，缺失时兼容回退 X-JeikCode-Client（避免上游同步或 IDE 插件丢交互态）
     let client_mode = req
         .headers()
         .get("x-zap-client")
+        .or_else(|| req.headers().get("x-jeikcode-client"))
         .and_then(|v| v.to_str().ok())
         .map(resolve_client_mode)
         .unwrap_or(SessionMode::Ide);
@@ -8034,8 +8094,53 @@ pub(crate) fn hash_path(path: &std::path::Path) -> String {
     NativeSessionManager::project_hash(path)
 }
 
+/// Bucket a NEW session will be written to. Existing catalog navigation must
+/// use the physical `CatalogEntry::project_bucket` instead: a working dir can
+/// be renamed after its sessions were stored under a historical bucket.
 fn response_project_hash(path: &std::path::Path) -> String {
     hash_path(path)
+}
+
+/// Resolve the physical catalog bucket for a logical working directory.
+///
+/// Order: the active session's bucket (if it matches this path), then the most
+/// recently updated visible catalog entry for the path, then the hash a brand
+/// new session would receive. This keeps a renamed project navigable without
+/// letting a recomputed hash silently select an unrelated bucket.
+fn project_bucket_for_path_in_root(
+    sessions_root: &std::path::Path,
+    path: &std::path::Path,
+) -> String {
+    let key = zap_capabilities::pathnorm::path_case_key(path);
+    let Ok(scan) = catalog_scan_in_root(sessions_root) else {
+        return hash_path(path);
+    };
+    if let Some(active) = active_catalog_location(&scan.entries) {
+        if let Some(entry) = scan
+            .entries
+            .iter()
+            .find(|entry| entry.id == active.id && entry.project_bucket == active.project_bucket)
+        {
+            if zap_capabilities::pathnorm::path_case_key(&entry.working_dir) == key {
+                return entry.project_bucket.clone();
+            }
+        }
+    }
+    let mut best: Option<&zap_capabilities::session::CatalogEntry> = None;
+    for entry in &scan.entries {
+        if zap_capabilities::pathnorm::path_case_key(&entry.working_dir) != key {
+            continue;
+        }
+        if best.is_none_or(|current| entry.updated_at_ms > current.updated_at_ms) {
+            best = Some(entry);
+        }
+    }
+    best.map(|entry| entry.project_bucket.clone())
+        .unwrap_or_else(|| hash_path(path))
+}
+
+fn project_bucket_for_path(path: &std::path::Path) -> String {
+    project_bucket_for_path_in_root(&NativeSessionManager::sessions_root(), path)
 }
 
 /// System temp directory prefixes to exclude from the project list.
@@ -8103,8 +8208,11 @@ fn list_projects_from_entries(
         if !catalog_entry_is_visible(sessions_root, &entry, active) {
             continue;
         }
+        // Physical bucket, not a hash recomputed from the current working dir:
+        // renamed/moved projects keep a historical bucket, and navigation must
+        // return the bucket that actually owns the sessions.
         by_project_entries
-            .entry(NativeSessionManager::project_hash(&entry.working_dir))
+            .entry(entry.project_bucket.clone())
             .or_default()
             .push(entry);
     }
@@ -8247,7 +8355,9 @@ fn catalog_entry_with_project(
     entry: &zap_capabilities::session::CatalogEntry,
 ) -> SessionMetaWithProject {
     SessionMetaWithProject {
-        project_hash: NativeSessionManager::project_hash(&entry.working_dir),
+        // Return the physical bucket so a short/full id lookup can navigate
+        // even when the working directory was renamed after the session was saved.
+        project_hash: entry.project_bucket.clone(),
         meta: catalog_entry_to_session_summary(entry),
     }
 }
@@ -8375,9 +8485,10 @@ fn list_sessions_from_entries(
 ) -> Vec<SessionSummary> {
     let mut entries: Vec<_> = raw_entries
         .into_iter()
+        // Physical bucket is the only project identity. A recomputed hash is
+        // not a navigation key: renamed projects keep their historical bucket.
         .filter(|entry| {
-            let entry_hash = NativeSessionManager::project_hash(&entry.working_dir);
-            (entry_hash == project_hash || entry.project_bucket == project_hash)
+            entry.project_bucket == project_hash
                 && catalog_entry_is_visible(sessions_root, entry, active)
         })
         .collect();
@@ -8543,6 +8654,35 @@ async fn serve_webui_index(
     webui::serve_webui(uri).await
 }
 
+/// The console is private even when deliberately exposed on a LAN or a public
+/// gateway. Keep crawlers out independently of auth.
+const WEBUI_NOINDEX: &str = "noindex, nofollow, noarchive, nosnippet";
+
+/// Every console/API response carries a noindex header. `robots.txt` and the
+/// HTML meta tags are defense in depth; they are not an auth boundary.
+async fn add_noindex_header(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(req).await;
+    response.headers_mut().insert(
+        HeaderName::from_static("x-robots-tag"),
+        HeaderValue::from_static(WEBUI_NOINDEX),
+    );
+    response
+}
+
+/// Serve a robots policy that disallows the entire console surface.
+async fn robots_txt() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (HeaderName::from_static("x-robots-tag"), WEBUI_NOINDEX),
+        ],
+        "User-agent: *\nDisallow: /\n",
+    )
+}
+
 /// SPA 静态资源回退：同时纠正用户误输入的 `/token=<value>` 路径，重定向为 `/?token=<value>` 触发正常交接鉴权。
 async fn serve_webui_fallback(uri: axum::http::Uri) -> axum::response::Response {
     if let Some(raw_token) = uri.path().strip_prefix("/token=") {
@@ -8606,13 +8746,25 @@ struct ProjectStateResponse {
 
 /// GET /project - Get current project state
 async fn get_project_state(State(state): State<AppState>) -> impl IntoResponse {
-    let state = state.project.read().await;
+    let (working_dir, previous_dir, recent_dirs, name) = {
+        let project = state.project.read().await;
+        (
+            project.working_dir.clone(),
+            project.previous_dir.clone(),
+            project.recent_dirs.clone(),
+            project.name.clone(),
+        )
+    };
+    let scan_dir = working_dir.clone();
+    let project_hash = run_session_catalog_io(move || Ok(project_bucket_for_path(&scan_dir)))
+        .await
+        .unwrap_or_else(|_| hash_path(&working_dir));
     Json(ProjectStateResponse {
-        working_dir: state.working_dir.clone(),
-        previous_dir: state.previous_dir.clone(),
-        recent_dirs: state.recent_dirs.clone(),
-        name: state.name.clone(),
-        project_hash: hash_path(&state.working_dir),
+        working_dir,
+        previous_dir,
+        recent_dirs,
+        name,
+        project_hash,
     })
 }
 
@@ -8776,7 +8928,10 @@ async fn change_dir(
             });
         }
 
-        let hash = hash_path(&new_path);
+        let hash_dir = new_path.clone();
+        let hash = run_session_catalog_io(move || Ok(project_bucket_for_path(&hash_dir)))
+            .await
+            .unwrap_or_else(|_| hash_path(&new_path));
         state.telemetry.track(Event::UseCommand {
             type_: "cd".into(),
             success: Some(true),
@@ -11594,13 +11749,25 @@ async fn bootstrap_handler(State(state): State<AppState>) -> impl IntoResponse {
     });
 
     let project_fut = async {
-        let proj = state.project.read().await;
+        let (working_dir, previous_dir, recent_dirs, name) = {
+            let proj = state.project.read().await;
+            (
+                proj.working_dir.clone(),
+                proj.previous_dir.clone(),
+                proj.recent_dirs.clone(),
+                proj.name.clone(),
+            )
+        };
+        let scan_dir = working_dir.clone();
+        let project_hash = run_session_catalog_io(move || Ok(project_bucket_for_path(&scan_dir)))
+            .await
+            .unwrap_or_else(|_| hash_path(&working_dir));
         ProjectStateResponse {
-            working_dir: proj.working_dir.clone(),
-            previous_dir: proj.previous_dir.clone(),
-            recent_dirs: proj.recent_dirs.clone(),
-            name: proj.name.clone(),
-            project_hash: hash_path(&proj.working_dir),
+            working_dir,
+            previous_dir,
+            recent_dirs,
+            name,
+            project_hash,
         }
     };
 
@@ -11732,7 +11899,16 @@ async fn append_session_messages(
         messages.push((role, msg.content));
     }
 
-    let project_hash = response_project_hash(&working_dir);
+    // Append to the bucket that actually owns this session, not a bucket
+    // recomputed from the current working dir (renames/moves preserve history).
+    let lookup_id = session_id.clone();
+    let project_hash = run_session_catalog_io(move || {
+        Ok(resolve_session_by_id(&lookup_id)?.map(|resolved| resolved.project_hash))
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| response_project_hash(&working_dir));
     let client_request_id = req
         .client_request_id
         .as_deref()
@@ -11827,7 +12003,7 @@ async fn search_sessions(Query(query): Query<SearchQuery>) -> impl IntoResponse 
 /// distinguish an active lease (`409`) from missing data (`404`) and an
 /// unexpected storage failure (`500`). Flattening everything into
 /// `io::Error::other` made that distinction impossible.
-fn delete_session_file(project_hash: &str, session_id: &str) -> anyhow::Result<()> {
+pub(crate) fn delete_session_file(project_hash: &str, session_id: &str) -> anyhow::Result<()> {
     crate::legacy_convert::delete_catalog_session_in_project(project_hash, session_id)?;
     // 跨实例增量：删行 + 让客户端丢弃该 id 的本地缓存。
     publish_global(GlobalWireEvent::SessionDeleted {
@@ -11837,8 +12013,38 @@ fn delete_session_file(project_hash: &str, session_id: &str) -> anyhow::Result<(
     Ok(())
 }
 
-fn valid_project_bucket(project_bucket: &str) -> bool {
+pub(crate) fn valid_project_bucket(project_bucket: &str) -> bool {
     project_bucket.len() == 16 && project_bucket.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(crate) async fn cleanup_deleted_session_resources(state: &AppState, session_id: &str) {
+    // Global sidecars are session-id keyed and are not under the
+    // project bucket; delete them with the session.
+    zap_capabilities::session::inputs::clear_global(session_id);
+    zap_capabilities::session::partial::clear_global(session_id);
+    let working_dir = state.project.read().await.working_dir.clone();
+    let id_for_cleanup = session_id.to_string();
+    let active_chats_cleanup = state.active_chats.clone();
+    // Session files are already gone. Reap MCP, kill session background tasks,
+    // and clean up session background log files asynchronously.
+    tokio::spawn(async move {
+        let pool = zap_capabilities::mcp::SessionMcpPool::global();
+        pool.retire_session(&working_dir, &id_for_cleanup).await;
+        pool.retire_session_id(&id_for_cleanup).await;
+
+        // Cascade terminate all background services owned by this session
+        zap_capabilities::tools::task::cancel_subagents_for_session(&id_for_cleanup);
+        zap_capabilities::tools::bash_runtime::kill_by_session_id(&id_for_cleanup);
+
+        // Delete all ephemeral log files matching jeikcode-back-{session_id}-*.log
+        zap_capabilities::tools::cleanup_session_logs(&id_for_cleanup).await;
+
+        // Release session-scoped approval mode override
+        crate::live_api::live_clear_session_approval_mode(&id_for_cleanup);
+
+        // Clean up active chat registry state (session seq, terminal frames, standby watchers)
+        active_chats_cleanup.clear_session(&id_for_cleanup).await;
+    });
 }
 
 fn delete_session_api_error(
@@ -12174,33 +12380,7 @@ async fn delete_session(
                 .await;
         match deleted {
             Ok(Ok(())) => {
-                // Global sidecars are session-id keyed and are not under the
-                // project bucket; delete them with the session.
-                zap_capabilities::session::inputs::clear_global(&id);
-                zap_capabilities::session::partial::clear_global(&id);
-                let working_dir = state_clone.project.read().await.working_dir.clone();
-                let id_for_cleanup = id.clone();
-                let active_chats_cleanup = state_clone.active_chats.clone();
-                // Session files are already gone. Reap MCP, kill session background tasks,
-                // and clean up session background log files asynchronously.
-                tokio::spawn(async move {
-                    let pool = zap_capabilities::mcp::SessionMcpPool::global();
-                    pool.retire_session(&working_dir, &id_for_cleanup).await;
-                    pool.retire_session_id(&id_for_cleanup).await;
-
-                    // Cascade terminate all background services owned by this session
-                    zap_capabilities::tools::task::cancel_subagents_for_session(&id_for_cleanup);
-                    zap_capabilities::tools::bash_runtime::kill_by_session_id(&id_for_cleanup);
-
-                    // Delete all ephemeral log files matching jeikcode-back-{session_id}-*.log
-                    zap_capabilities::tools::cleanup_session_logs(&id_for_cleanup).await;
-
-                    // Release session-scoped approval mode override
-                    crate::live_api::live_clear_session_approval_mode(&id_for_cleanup);
-
-                    // Clean up active chat registry state (session seq, terminal frames, standby watchers)
-                    active_chats_cleanup.clear_session(&id_for_cleanup).await;
-                });
+                cleanup_deleted_session_resources(&state_clone, &id).await;
                 state_clone.telemetry.track(Event::UseCommand {
                     type_: "delete_session".into(),
                     success: Some(true),
@@ -17015,6 +17195,13 @@ fn persist_admitted_user_fields(
     }
     let manager =
         NativeSessionManager::with_root(NativeSessionManager::sessions_root().join(&bucket));
+    // 提问采纳 = 用户可感知活跃：在服务端唯一的 send 边界刷新时间戳。
+    // 新建会话此时 meta 尚未创建（`publish_chat_session_assignment` 会以当前
+    // 时间创建），NotFound 静默跳过；随后的 `session_assigned` upsert 会推送
+    // 这份权威行（已存在会话），所有实例据此立即上浮侧栏时间。
+    let _ = manager.update_meta(session_id, |meta| {
+        meta.updated_at = zap_capabilities::session::now_ms();
+    });
     let display_images: Vec<zap_capabilities::session::DisplayImage> = images
         .iter()
         .map(|image| zap_capabilities::session::DisplayImage {
@@ -20571,6 +20758,26 @@ struct FsEntryDto {
     is_ignored: bool,
 }
 
+/// 为 `/fs/tree` 的目标目录解析 `.gitignore` 匹配基准根目录。
+/// 当 daemon 以 `--dir` 绑定默认工作区而前端切换浏览其他工作区时，
+/// 必须使用目标目录自身的仓库根或目录本身，避免将域外路径传给 `Gitignore` 引发 panic。
+fn resolve_fs_tree_gitignore_root(
+    bind_root: &std::path::Path,
+    active_root: Option<&std::path::Path>,
+    abs_dir: &std::path::Path,
+) -> std::path::PathBuf {
+    if abs_dir.starts_with(bind_root) {
+        return bind_root.to_path_buf();
+    }
+    if let Some(git_root) = abs_dir.ancestors().find(|dir| dir.join(".git").exists()) {
+        return git_root.to_path_buf();
+    }
+    if let Some(active) = active_root.filter(|p| abs_dir.starts_with(p)) {
+        return active.to_path_buf();
+    }
+    abs_dir.to_path_buf()
+}
+
 fn load_fs_tree_gitignore(
     root: &std::path::Path,
     current_dir: &std::path::Path,
@@ -20643,7 +20850,16 @@ async fn fs_tree(State(state): State<AppState>, Query(q): Query<FsTreeQuery>) ->
         );
     }
 
-    let gitignore = load_fs_tree_gitignore(&root, &abs_dir);
+    let active_root = {
+        let project = state.project.read().await;
+        let canon = project
+            .working_dir
+            .canonicalize()
+            .unwrap_or_else(|_| project.working_dir.clone());
+        zap_capabilities::pathnorm::strip_verbatim_path(&canon)
+    };
+    let gitignore_root = resolve_fs_tree_gitignore_root(&root, Some(&active_root), &abs_dir);
+    let gitignore = load_fs_tree_gitignore(&gitignore_root, &abs_dir);
 
     let mut entries_res: Vec<FsEntryDto> = Vec::new();
     let mut dirs: Vec<String> = Vec::new();
@@ -20661,11 +20877,11 @@ async fn fs_tree(State(state): State<AppState>, Query(q): Query<FsTreeQuery>) ->
             let full_p = entry_path.to_string_lossy().replace('\\', "/");
 
             let is_ignored = {
-                let rel_opt = entry_path.strip_prefix(&root).ok();
-                let matched = if let Some(rel) = rel_opt {
+                let matched = if let Ok(rel) = entry_path.strip_prefix(&gitignore_root) {
                     gitignore.matched_path_or_any_parents(rel, is_dir)
                 } else {
-                    gitignore.matched_path_or_any_parents(&entry_path, is_dir)
+                    // 安全降级：绝不向 Gitignore 传入不属于 gitignore_root 的路径，否则 crate 会 panic
+                    ignore::Match::None
                 };
                 match matched {
                     ignore::Match::Ignore(_) => true,
@@ -23670,10 +23886,18 @@ async fn bind_scanning_ports(
     u16,
 )> {
     if reclaim_stale && start_port > 0 {
-        // 桌面端启动时，若存在之前脱离桌面壳的孤儿子进程占用持久化端口，先行清理回收，
+        // 桌面端启动时，若存在之前脱离桌面壳托管的孤儿子进程，先行回收，
         // 避免新启动的桌面端因旧孤儿进程霸占端口而被迫将端口 +1 顺延覆盖用户配置。
-        if std::env::var_os("JEIKCODE_DESKTOP").is_some() {
-            if api_config::kill_zombie_processes_all() > 0 {
+        // 回收判定基于桌面壳写入的托管标记与宿主 PID，绝不按安装路径判断。
+        if std::env::var_os("ZAP_DESKTOP").is_some()
+            || std::env::var_os("JEIKCODE_DESKTOP").is_some()
+        {
+            // 全机进程枚举是阻塞操作，放入 blocking 线程池，避免饿死 Tokio worker。
+            let reclaimed =
+                tokio::task::spawn_blocking(api_config::reclaim_orphaned_desktop_children)
+                    .await
+                    .unwrap_or(0);
+            if reclaimed > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
         }
@@ -24944,7 +25168,36 @@ fn decode_native_picked_path(raw: &[u8]) -> Option<String> {
     None
 }
 
+static PICK_DIR_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct PickDirFlightGuard;
+
+impl Drop for PickDirFlightGuard {
+    fn drop(&mut self) {
+        PICK_DIR_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 async fn fs_pick_dir() -> impl IntoResponse {
+    if PICK_DIR_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        tracing::info!(
+            "fs/pick_dir: native directory picker already open; ignoring duplicate request"
+        );
+        return Json(serde_json::json!({
+            "path": null,
+            "canceled": true
+        }));
+    }
+    let _guard = PickDirFlightGuard;
     let result = tokio::task::spawn_blocking(pick_directory_native)
         .await
         .unwrap_or(None);
@@ -25209,6 +25462,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         // does the one-time-token → HttpOnly-cookie handoff (CWE-598); the
         // fallback serves SPA routes/assets and never carries a token.
         .route("/", axum::routing::get(serve_webui_index))
+        .route("/robots.txt", get(robots_txt))
         .fallback(serve_webui_fallback);
 
     // 受保护路由：所有数据/API 端点。仅 webui 模式（enforce_token=true）强制 token 鉴权；
@@ -25451,14 +25705,6 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             get(api_config::get_remote_access).post(api_config::post_remote_access),
         )
         .route(
-            "/api/system/legacy-status",
-            get(api_config::get_legacy_status),
-        )
-        .route(
-            "/api/system/migrate-legacy",
-            post(api_config::post_migrate_legacy),
-        )
-        .route(
             "/api/system/desktop-settings",
             get(api_config::get_desktop_settings).post(api_config::post_desktop_settings),
         )
@@ -25539,6 +25785,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             legacy_live_deprecation_middleware,
         ))
         .layer(axum::middleware::from_fn(activity_tracker_middleware))
+        .layer(axum::middleware::from_fn(add_noindex_header))
         .layer(axum::Extension(last_activity.clone()))
         .layer(cors_layer());
     let _ = router_slot.set(app.clone());
@@ -26500,6 +26747,135 @@ mod tests {
             http_router: Arc::new(std::sync::OnceLock::new()),
             extra_remote: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    #[tokio::test]
+    async fn fs_tree_supports_workspaces_outside_bound_working_dir() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+
+        fn encode_query_val(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for b in s.as_bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    out.push(*b as char);
+                } else {
+                    out.push_str(&format!("%{:02X}", b));
+                }
+            }
+            out
+        }
+
+        let home = ScopedChatHome::new();
+        let bound_dir = home._dir.path().join("source");
+        let other_repo = home._dir.path().join("other-repo");
+        let other_repo_sub = other_repo.join("sub");
+        let other_plain = home._dir.path().join("skills");
+        std::fs::create_dir_all(&bound_dir).unwrap();
+        std::fs::create_dir_all(other_repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&other_repo_sub).unwrap();
+        std::fs::create_dir_all(&other_plain).unwrap();
+        std::fs::write(other_repo.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(other_repo.join("README.md"), "ok").unwrap();
+        std::fs::write(other_repo_sub.join("visible.txt"), "ok").unwrap();
+        std::fs::write(other_repo_sub.join("ignored.txt"), "skip").unwrap();
+        std::fs::write(other_plain.join("AGENTS.md"), "ok").unwrap();
+
+        let mut state = chat_test_state(&home);
+        state.bind_working_dir = bound_dir.clone();
+        {
+            let mut project = state.project.write().await;
+            project.working_dir = bound_dir.clone();
+        }
+        let app = Router::new()
+            .route("/fs/tree", axum::routing::get(crate::fs_tree))
+            .with_state(state);
+
+        // 1. 绑定目录之外的 Git 仓库根目录与子目录不应因 strip_prefix 失败 panic，且应加载该仓库自身的 .gitignore
+        let repo_uri = format!(
+            "/fs/tree?path={}",
+            encode_query_val(&other_repo.to_string_lossy())
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(repo_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["success"], true);
+        assert!(body["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "README.md"));
+
+        let sub_uri = format!(
+            "/fs/tree?path={}",
+            encode_query_val(&other_repo_sub.to_string_lossy())
+        );
+        let sub_resp = app
+            .clone()
+            .oneshot(Request::builder().uri(sub_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(sub_resp.status(), StatusCode::OK);
+        let sub_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(sub_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let entries = sub_body["entries"].as_array().unwrap();
+        let visible = entries
+            .iter()
+            .find(|e| e["name"] == "visible.txt")
+            .expect("visible.txt present");
+        let ignored = entries
+            .iter()
+            .find(|e| e["name"] == "ignored.txt")
+            .expect("ignored.txt present");
+        assert_eq!(visible["is_ignored"], false);
+        assert_eq!(ignored["is_ignored"], true);
+
+        // 2. 绑定目录之外的无 .git 普通工作区目录同样应正常列出文件
+        let plain_uri = format!(
+            "/fs/tree?path={}",
+            encode_query_val(&other_plain.to_string_lossy())
+        );
+        let plain_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(plain_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plain_resp.status(), StatusCode::OK);
+        let plain_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(plain_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plain_body["success"], true);
+        assert!(plain_body["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "AGENTS.md"));
     }
 
     #[test]
@@ -27486,6 +27862,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wait_for_session_release_distinguishes_winding_down_from_active() {
+        let registry = ActiveChatRegistry::default();
+        let cancel = CancellationToken::new();
+
+        // 1. 已进入终态收尾（terminal_reached）时，等待超过 active_grace 但仍在 winding_down 内即可顺利放行
+        let first = registry.admit(Some("team-sess-1"), None).await.unwrap();
+        registry
+            .mark_terminal(
+                &first.operation_id,
+                &ChatEvent::Done {
+                    tokens: 0,
+                    tool_calls: 0,
+                    session_id: "team-sess-1".into(),
+                    message: None,
+                    message_id: None,
+                    stop_reason: None,
+                },
+            )
+            .await;
+        let reg_bg = registry.clone();
+        let first_op = first.operation_id.clone();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            reg_bg.complete(&first_op).await;
+        });
+        let released = registry
+            .wait_for_session_release(
+                "team-sess-1",
+                Duration::from_secs(2),
+                Duration::from_millis(25),
+                &cancel,
+            )
+            .await;
+        assert!(
+            released,
+            "terminal_reached session should be awaited until complete()"
+        );
+        releaser.await.unwrap();
+
+        // 2. 仍在活跃生成（非 stopped/terminal_reached）时，仅等待短宽限期后返回 false，不打断原会话
+        let second = registry.admit(Some("team-sess-2"), None).await.unwrap();
+        let still_busy = registry
+            .wait_for_session_release(
+                "team-sess-2",
+                Duration::from_secs(2),
+                Duration::from_millis(40),
+                &cancel,
+            )
+            .await;
+        assert!(
+            !still_busy,
+            "active non-terminating session must not wait full winding_down timeout"
+        );
+        assert!(
+            !second.cancellation.is_cancelled(),
+            "wait_for_session_release must not preempt live native turn"
+        );
+        registry.complete(&second.operation_id).await;
+
+        // 3. 外部 cancel 触发时立即中断等待
+        let third = registry.admit(Some("team-sess-3"), None).await.unwrap();
+        registry.stop_operation(&third.operation_id).await;
+        let ext_cancel = CancellationToken::new();
+        let ext_cancel_bg = ext_cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            ext_cancel_bg.cancel();
+        });
+        let aborted = registry
+            .wait_for_session_release(
+                "team-sess-3",
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+                &ext_cancel,
+            )
+            .await;
+        assert!(!aborted, "cancelled wait must return false promptly");
+        registry.complete(&third.operation_id).await;
+    }
+
+    #[tokio::test]
     async fn admit_or_preempt_stops_occupancy_when_session_id_is_not_bound_yet() {
         let registry = ActiveChatRegistry::default();
         let first = registry
@@ -28331,6 +28788,66 @@ mod tests {
             projects[0].session_count,
             sessions.len(),
             "projects session_count 必须与可见会话列表长度完全一致"
+        );
+
+        // A recomputed hash is NOT a navigation key for a historical bucket.
+        let computed = SessionManager::project_hash(std::path::Path::new("/project"));
+        assert_ne!(computed, project_bucket);
+        assert!(
+            list_sessions_in_root(tmp.path(), &computed, Some(&active))
+                .unwrap()
+                .is_empty(),
+            "only the physical bucket may list these sessions"
+        );
+    }
+
+    #[test]
+    fn project_bucket_for_path_returns_the_physical_bucket() {
+        use zap_capabilities::session::{SessionManager, SessionMeta};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bucket = "0123456789abcdef";
+        let manager = SessionManager::with_root(tmp.path().join(bucket));
+        let mut meta = SessionMeta::new("renamed", "/renamed/project", 1);
+        meta.message_count = 1;
+        manager.write_meta(&meta).unwrap();
+
+        assert_eq!(
+            project_bucket_for_path_in_root(tmp.path(), std::path::Path::new("/renamed/project")),
+            bucket
+        );
+    }
+
+    #[test]
+    fn project_bucket_for_new_path_uses_the_computed_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = std::path::Path::new("/brand/new/project");
+        assert_eq!(
+            project_bucket_for_path_in_root(tmp.path(), path),
+            NativeSessionManager::project_hash(path)
+        );
+    }
+
+    #[test]
+    fn chat_admission_stamps_existing_session_activity() {
+        let home = ScopedChatHome::new();
+        let working_dir = home._dir.path().join("project");
+        std::fs::create_dir_all(&working_dir).unwrap();
+        let session_id = "44444444-4444-4444-8444-444444444444";
+        let manager = NativeSessionManager::for_project(&working_dir);
+        let mut meta = zap_capabilities::session::SessionMeta::new(
+            session_id,
+            working_dir.to_string_lossy(),
+            1,
+        );
+        meta.owner = zap_capabilities::session::StorageOwner::Native;
+        manager.write_meta(&meta).unwrap();
+
+        persist_admitted_user_fields("hello", &[], Some(&working_dir), session_id, "input-1");
+
+        assert!(
+            manager.read_meta(session_id).unwrap().updated_at > 1,
+            "the admitted prompt must stamp the sidebar activity clock"
         );
     }
 
@@ -31679,6 +32196,64 @@ mod client_identity_tests {
         annotate_client_input_ids_with(&mut rows, &map);
         assert_eq!(rows[0].client_input_id.as_deref(), Some("client-steer-1"));
         assert_eq!(rows[1].client_input_id, None);
+    }
+
+    #[tokio::test]
+    async fn robots_txt_blocks_crawlers_with_noindex_headers() {
+        let response = robots_txt().await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-robots-tag")
+                .and_then(|v| v.to_str().ok()),
+            Some(WEBUI_NOINDEX)
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("robots body");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("User-agent: *"));
+        assert!(body.contains("Disallow: /"));
+    }
+
+    #[tokio::test]
+    async fn activity_tracker_accepts_both_zap_and_jeikcode_client_headers() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+
+        async fn echo_mode(axum::Extension(mode): axum::Extension<SessionMode>) -> String {
+            format!("{mode:?}")
+        }
+
+        let app = Router::new()
+            .route("/probe", axum::routing::get(echo_mode))
+            .layer(axum::middleware::from_fn(activity_tracker_middleware));
+
+        for (header_name, header_val, expected) in [
+            ("x-zap-client", "webui", "Webui"),
+            ("x-jeikcode-client", "webui", "Webui"),
+            ("x-jeikcode-client", "vscode", "Vscode"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/probe")
+                        .header(header_name, header_val)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&body),
+                expected,
+                "header {header_name}={header_val} must resolve to {expected}"
+            );
+        }
     }
 
     #[tokio::test]

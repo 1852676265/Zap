@@ -67,8 +67,9 @@ fn foreground_state_from_ui(state: &UiState) -> bg_runtime::RuntimeState {
 /// with `RewindCatalogRefreshed`, which the main loop turns into the Rewind
 /// modal (or a "no rewind points" notice) via `install_pending_rewind_modal`.
 /// Idle-only: rewinding mutates conversation history, so it must not race a
-/// running turn (mirrors the double-Esc gate and `dispatch_undo`). Workspace/code
-/// Rewind is disabled in v5.0.5.
+/// running turn (mirrors the double-Esc gate and `dispatch_undo`). Code Rewind
+/// is gated off until the checkpoint store has bounded GC/quota; the catalog
+/// carries the machine-readable reason.
 pub(super) fn dispatch_rewind(state: &UiState, ctx: &LoopCtx, renderer: &mut dyn Renderer) {
     if state.phase != crate::state::UiPhase::Idle {
         renderer.render(UiLine::CommandOutput(t(Msg::CmdRewindBusy).into_owned()));
@@ -2136,9 +2137,9 @@ fn execute_slash_command_impl(
                  [providers.deepseek]\n\
                  type           = \"openai\"\n\
                  api_key        = \"sk-...\"\n\
-                 model          = \"deepseek-chat\"\n\
+                 model          = \"deepseek-v4-pro\"\n\
                  base_url       = \"https://api.deepseek.com/v1\"\n\
-                 context_window = 64000\n\
+                 context_window = 1000000\n\
                  ```\n\
                  \n\
                  Full reference: docs/config.example.toml (every field, every provider flavour).\n\
