@@ -21,6 +21,40 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v2.0.4 (2026-12-03)
+
+- **[Agent Teams Async Lead Analysis & Delivery] Non-blocking codebase pre-analysis, live execution traces, and round SQL refresh**:
+  - Added asynchronous Lead codebase analysis jobs with live phase, tool call, and reasoning progress tracking, eliminating request timeouts during multi-repository planning, revisions, and incremental member additions.
+  - Added read-only Lead pre-run codebase inspection with interactive confirmation, preserved multi-wave dependency ordering across custom and documentation-assembly tasks, and added native session synchronization and one-click round delivery SQL refresh.
+  - Strengthened multi-round delivery isolation and rework SQL extraction while automatically cancelling active Lead analysis jobs when a team run is paused, cancelled, or deleted.
+- **[Desktop Terminal CLI & Installer] One-click `zap` CLI setup, PATH repair, and Windows desktop integration**:
+  - Added a Desktop Settings Terminal CLI status card and installation dialog to detect, install, update, safely replace, or repair PATH for the `zap` terminal command without overwriting external or package-managed binaries.
+  - Added Windows NSIS post-install desktop shortcut and AppUserModelId refresh, fixed in-app drag-and-drop inside the desktop window, improved desktop-supervised restart and updater retries, and reclaimed orphaned background child processes on startup.
+- **[WebUI Diff, Tool Cards & Reliability] Side-by-side diff viewer, right-panel diff mode, and smoother workspace controls**:
+  - Upgraded the Diff Viewer to a side-by-side unified layout and added a preference to open modified files clicked in chat directly in the right panel's new Diff tab.
+  - Redesigned tool execution rows with clearer summaries and parameter highlights, compacted the provider and model manager, added race protection for Skill/MCP toggles, removed premature timeouts on native folder pickers, and separated core vs. desktop shell update indicators.
+  - Fixed historical turn elapsed timers, local notice anchoring, view-switch streaming preservation, and added full translations across all 11 supported languages.
+- **[Core Runtime, Providers & Tools] Connection resilience, Gemini/DeepSeek model updates, and improved compaction**:
+  - Added selective HTTP connection-pool reset on transport and timeout errors, active TCP/HTTP2 keepalives, clearer localized retry progress notices, and updated default reasoning configurations for Gemini 3+, DeepSeek, and Grok models.
+  - Improved overflow compaction reliability across repeated compactions and low token thresholds, added new-file diff previews for file writes, improved Windows mixed-encoding command output decoding, and enabled conversation-only `/rewind` in TUI.
+
+---
+
+- **[Agent Teams 异步负责人分析与交付] 非阻塞代码库预检、实时过程追踪与分期 SQL 刷新**：
+  - 新增异步非阻塞负责人代码库分析任务，支持实时查看分析阶段、工具调用与思考进展，彻底解决多仓规划、定向改造与追加成员时的长耗时超时问题。
+  - 新增新建团队前的只读代码库预检与确认流程，完整保留自定义成员及文档汇总任务的多波次依赖顺序，并支持从原生会话同步成果与一键刷新分期交付 SQL。
+  - 强化多期交付隔离与返工增量 SQL 提取，并在暂停、取消或删除团队任务时自动联动终止运行中的分析作业。
+- **[桌面端终端 CLI 管理与安装体验] 一键配置 `zap` 终端命令、自动修复 PATH 与桌面集成**：
+  - 在系统设置桌面页新增终端 CLI 状态检测卡片与安装向导，支持一键安装、升级、备份替换及 PATH 修复，并在检测到外部更新版本或包管理器安装时自动保护不误覆盖。
+  - 新增 Windows 安装向导快捷方式与任务栏标识自动刷新、修复桌面窗口内拖拽交互、增强桌面托管重启与更新检查重试，并在启动时自动清理孤儿后台子进程。
+- **[WebUI 分栏 Diff、工具卡片与交互稳定性] 左右分栏差异对比、右侧面板 Diff 视图与体验打磨**：
+  - 将差异查看器升级为左右分栏对比布局，并新增「点击对话中改动文件时打开 Diff」设置项，支持直接在右侧预览面板新增的 Diff 标签页查看变更。
+  - 升级工具调用行展示与参数语义高亮、重构更紧凑的供应商与模型管理界面、为 Skill/MCP 开关增加防并发回弹保护、解除原生目录选择弹窗超时限制，并区分内核与桌面壳更新提示。
+  - 修复历史轮次耗时显示、系统通知定位、切换会话视图时的流式状态保持，并同步补齐全部 11 种界面语言翻译。
+- **[核心运行时、模型适配与工具能力] 连接自愈、Gemini/DeepSeek 新模型适配与压缩增强**：
+  - 新增传输与超时故障定向重置连接池、TCP/HTTP2 主动保活与更清晰的多语言重试进度提示，并更新 Gemini 3+、DeepSeek 与 Grok 系列的默认推理配置。
+  - 优化多次上下文压缩幂等性与低阈值触发表现，新增新建文件写入时的 Diff 预览、改善 Windows 混合编码命令行输出解码，并在 TUI 中支持仅回退对话的 `/rewind` 操作。
+
 ## v2.0.3 (2026-11-26)
 
 - **[Agent Teams QA Gate & Multi-Round Delivery] Targeted upstream rework, round snapshots, and lead memory binding**:

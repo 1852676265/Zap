@@ -4877,7 +4877,7 @@ dependencies = [
 
 [[package]]
 name = "zap"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -4923,7 +4923,7 @@ dependencies = [
 
 [[package]]
 name = "zap-agent-teams"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4946,7 +4946,7 @@ dependencies = [
 
 [[package]]
 name = "zap-auth"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "anyhow",
  "fs2",
@@ -4967,7 +4967,7 @@ dependencies = [
 
 [[package]]
 name = "zap-capabilities"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -5037,7 +5037,7 @@ dependencies = [
 
 [[package]]
 name = "zap-clix"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5058,7 +5058,7 @@ dependencies = [
 
 [[package]]
 name = "zap-coding"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5085,7 +5085,7 @@ dependencies = [
 
 [[package]]
 name = "zap-config"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "anyhow",
  "dirs",
@@ -5104,7 +5104,7 @@ dependencies = [
 
 [[package]]
 name = "zap-daemon"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5152,7 +5152,7 @@ dependencies = [
 
 [[package]]
 name = "zap-kernel"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "async-trait",
  "futures",
@@ -5167,7 +5167,7 @@ dependencies = [
 
 [[package]]
 name = "zap-neural-memory"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5189,7 +5189,7 @@ dependencies = [
 
 [[package]]
 name = "zap-review"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "async-trait",
  "futures",
@@ -5204,7 +5204,7 @@ dependencies = [
 
 [[package]]
 name = "zap-telemetry"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5226,7 +5226,7 @@ dependencies = [
 
 [[package]]
 name = "zap-tuix"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5272,7 +5272,7 @@ dependencies = [
 
 [[package]]
 name = "zap-updater"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "anyhow",
  "chrono",
